@@ -27,9 +27,10 @@ data class RenderSettings(
     val temporalDenoiseStrength: Float = 0.55f,
     /**
      * Controls temporal window size & motion rejection threshold:
-     *   0.00..0.33 -> 4 frames (3 prev + current, max noise reduction)
-     *   0.34..0.66 -> 3 frames (2 prev + current, balanced)
-     *   0.67..1.00 -> 2 frames (1 prev + current, sharpest with more noise)
+     *   0.00..0.24 -> 8 frames (7 prev + current, maximum noise reduction)
+     *   0.25..0.49 -> 6 frames (5 prev + current, clean)
+     *   0.50..0.74 -> 4 frames (3 prev + current, balanced)
+     *   0.75..1.00 -> 2 frames (1 prev + current, sharpest with more noise)
      */
     val temporalSharpness: Float = 0.35f,
     /** Enables coarse-to-fine patch block-matching optical flow for moving subjects & pans. */
@@ -52,12 +53,13 @@ data class RenderSettings(
         get() = activeTemporalPrevFrames + 1
 
     companion object {
-        const val MAX_TEMPORAL_PREV_FRAMES = 3
+        const val MAX_TEMPORAL_PREV_FRAMES = 7
         const val RING_SIZE = MAX_TEMPORAL_PREV_FRAMES + 1
 
         fun temporalPrevFramesForSharpness(sharpness: Float): Int = when {
-            sharpness.coerceIn(0f, 1f) < 0.34f -> 3 // 4-frame window (max clean)
-            sharpness.coerceIn(0f, 1f) < 0.67f -> 2 // 3-frame window (balanced)
+            sharpness.coerceIn(0f, 1f) < 0.25f -> 7 // 8-frame window (max clean)
+            sharpness.coerceIn(0f, 1f) < 0.50f -> 5 // 6-frame window (clean)
+            sharpness.coerceIn(0f, 1f) < 0.75f -> 3 // 4-frame window (balanced)
             else -> 1                               // 2-frame window (sharpest, more noise)
         }
     }
@@ -68,8 +70,8 @@ data class RenderSettings(
  *   Pass 1 (`raw_pipeline.frag`): lossless GL_R16UI Bayer -> highlight reconstruction ->
  *       Malvar-He-Cutler 5x5 demosaic -> linear Wide Gamut (AWG3 / Rec.2020 / DWG) RGBA16F ring FBO.
  *   Pass 2 (`stabilize_warp.frag`): rolling-shutter homography + lens distortion + Catmull-Rom
- *       linear resampling -> multi-frame Temporal NR (2..4 frames driven by sharpness) ->
- *       independent Luminance & Chroma bilateral NR -> LogC3 / S-Log3 / HLG -> optional 3D LUT.
+ *       linear resampling -> multi-frame Temporal NR (2..8 frames driven by sharpness) ->
+ *       independent Luminance & wide Chroma bilateral NR -> LogC3 / S-Log3 / HLG -> optional 3D LUT.
  *
  * Must be created, invoked, and closed on the thread owning the active EGLContext.
  */
@@ -131,6 +133,10 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var uWarpPrevFrame0 = -1
     private var uWarpPrevFrame1 = -1
     private var uWarpPrevFrame2 = -1
+    private var uWarpPrevFrame3 = -1
+    private var uWarpPrevFrame4 = -1
+    private var uWarpPrevFrame5 = -1
+    private var uWarpPrevFrame6 = -1
     private var uWarpLogCurve = -1
     private var uWarpPreviewViewTransform = -1
     private var uWarpLut3dEnabled = -1
@@ -292,8 +298,16 @@ class RawGlPipeline(private val context: Context) : Closeable {
             if (settings.motionCompensationEnabled) 1 else 0,
         )
 
-        // Bind previous linear RGBA16F frames onto units 2, 3, 4
-        val prevUniforms = intArrayOf(uWarpPrevFrame0, uWarpPrevFrame1, uWarpPrevFrame2)
+        // Bind previous linear RGBA16F frames onto units 2..8
+        val prevUniforms = intArrayOf(
+            uWarpPrevFrame0,
+            uWarpPrevFrame1,
+            uWarpPrevFrame2,
+            uWarpPrevFrame3,
+            uWarpPrevFrame4,
+            uWarpPrevFrame5,
+            uWarpPrevFrame6,
+        )
         for (age in 0 until RenderSettings.MAX_TEMPORAL_PREV_FRAMES) {
             val unit = 2 + age
             GLES32.glActiveTexture(GLES32.GL_TEXTURE0 + unit)
@@ -617,6 +631,10 @@ class RawGlPipeline(private val context: Context) : Closeable {
         uWarpPrevFrame0 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame0")
         uWarpPrevFrame1 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame1")
         uWarpPrevFrame2 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame2")
+        uWarpPrevFrame3 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame3")
+        uWarpPrevFrame4 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame4")
+        uWarpPrevFrame5 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame5")
+        uWarpPrevFrame6 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame6")
         uWarpLogCurve = GLES32.glGetUniformLocation(warpProgram, "uLogCurve")
         uWarpPreviewViewTransform = GLES32.glGetUniformLocation(warpProgram, "uPreviewViewTransform")
         uWarpLut3dEnabled = GLES32.glGetUniformLocation(warpProgram, "uLut3dEnabled")

@@ -128,6 +128,55 @@ jobs:
 
           ls -lh "${PREBUILT_DIR}/" | tee -a build-decoder.log
 
+      - name: Set up Rust toolchain (for gyroflow-core)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-gyroflow-${{ hashFiles('app/src/main/cpp/third_party/gyroflow-ffi/Cargo.toml') }}
+
+      - name: Build libgyroflow_core.so (open-source Gyroflow)
+        shell: bash
+        run: |
+          set -euo pipefail
+          THIRD_PARTY="app/src/main/cpp/third_party"
+          GYROFLOW_DIR="${THIRD_PARTY}/gyroflow"
+          GYROFLOW_FFI_DIR="${THIRD_PARTY}/gyroflow-ffi"
+          JNILIBS_DIR="app/src/main/jniLibs/arm64-v8a"
+
+          mkdir -p "${JNILIBS_DIR}"
+          rm -rf "${GYROFLOW_DIR}"
+
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked 2>&1 | tee build-gyroflow.log
+          fi
+
+          (
+            git clone --depth 1 --branch v1.6.1 https://github.com/gyroflow/gyroflow.git "${GYROFLOW_DIR}" \
+              || git clone --depth 1 https://github.com/gyroflow/gyroflow.git "${GYROFLOW_DIR}"
+          ) 2>&1 | tee -a build-gyroflow.log
+
+          echo "=== Building gyroflow-core C-ABI cdylib for arm64-v8a ===" | tee -a build-gyroflow.log
+          if (
+            cd "${GYROFLOW_FFI_DIR}" && \
+            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+              cargo ndk -t arm64-v8a --platform 24 \
+              -o "${GITHUB_WORKSPACE}/app/src/main/jniLibs" \
+              build --release
+          ) 2>&1 | tee -a build-gyroflow.log; then
+            ls -lh "${JNILIBS_DIR}/" | tee -a build-gyroflow.log
+          else
+            echo "WARNING: gyroflow-core build failed; inspect build-gyroflow.log. Continuing with fallback backend." | tee -a build-gyroflow.log
+          fi
+
       - name: Build Debug APK with Gradle
         shell: bash
         run: |
@@ -147,13 +196,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Build Logs on Failure
-        if: failure()
+      - name: Upload Build Logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: RawCine-build-logs
           path: |
             build-decoder.log
+            build-gyroflow.log
             build-gradle.log
           if-no-files-found: warn
           retention-days: 7

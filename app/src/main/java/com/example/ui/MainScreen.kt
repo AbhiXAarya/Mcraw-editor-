@@ -71,6 +71,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.encoder.ExportProgress
 import com.example.encoder.ExportSummary
+import com.example.pipeline.FolderAssetItem
 import com.example.pipeline.LogCurve
 import com.example.pipeline.TargetGamut
 import java.util.Locale
@@ -147,6 +148,38 @@ fun MainScreen(
         }
     }
 
+    val pickDcpFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.onDcpFolderSelected(treeUri)
+        }
+    }
+
+    val pickLensFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.onLensFolderSelected(treeUri)
+        }
+    }
+
+    val pickMultipleDcpLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.onImportMultipleDcp(uris)
+        }
+    }
+
+    val pickMultipleLensLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.onImportMultipleLens(uris)
+        }
+    }
+
     BackHandler(enabled = state.currentScreen == AppScreen.EDITOR && !state.isSettingsOpen) {
         viewModel.backToLibrary()
     }
@@ -209,6 +242,7 @@ fun MainScreen(
                         onPickGcsv = { pickGcsvLauncher.launch(arrayOf("*/*")) },
                         onClearGcsv = viewModel::clearGcsv,
                         onPickLensJson = { pickDeviceJsonLauncher.launch(arrayOf("*/*")) },
+                        onSelectLensFromFolder = viewModel::selectLensFromLibrary,
                         onClearLensJson = viewModel::clearDeviceProfile,
                         onDenoiseMasterToggle = viewModel::setDenoiseEnabled,
                         onLumaToggle = viewModel::setLumaDenoiseEnabled,
@@ -224,11 +258,13 @@ fun MainScreen(
                         onHighlightToggle = viewModel::setHighlightRecoveryEnabled,
                         onHighlightStrength = viewModel::setHighlightRecoveryStrength,
                         onPickDcp = { pickDcpLauncher.launch(arrayOf("*/*")) },
+                        onSelectDcpFromFolder = viewModel::selectDcpFromLibrary,
                         onClearDcp = viewModel::clearDcp,
                         onUseDefaultDcp = viewModel::applyDefaultDcp,
                         onPickCubeLut = { pickCubeLutLauncher.launch(arrayOf("*/*")) },
                         onClearCubeLut = viewModel::clearCubeLut,
                         onLutIntensityChange = viewModel::setLutIntensity,
+                        onBitrateChange = viewModel::setExportBitrateMbps,
                     )
                 }
             }
@@ -243,8 +279,16 @@ fun MainScreen(
             onClearLibraryFolder = viewModel::clearLibraryFolder,
             onPickDefaultDcp = { pickDefaultDcpLauncher.launch(arrayOf("*/*")) },
             onClearDefaultDcp = viewModel::clearDefaultDcp,
+            onImportMultipleDcp = { pickMultipleDcpLauncher.launch(arrayOf("*/*")) },
+            onRemoveImportedDcp = viewModel::removeImportedDcp,
+            onPickDcpFolder = { pickDcpFolderLauncher.launch(null) },
+            onClearDcpFolder = viewModel::clearDcpFolder,
             onPickDeviceJson = { pickDeviceJsonLauncher.launch(arrayOf("*/*")) },
             onClearDeviceJson = viewModel::clearDeviceProfile,
+            onImportMultipleLens = { pickMultipleLensLauncher.launch(arrayOf("*/*")) },
+            onRemoveImportedLens = viewModel::removeImportedLens,
+            onPickLensFolder = { pickLensFolderLauncher.launch(null) },
+            onClearLensFolder = viewModel::clearLensFolder,
         )
     }
 }
@@ -264,6 +308,7 @@ private fun EditorScreen(
     onPickGcsv: () -> Unit,
     onClearGcsv: () -> Unit,
     onPickLensJson: () -> Unit,
+    onSelectLensFromFolder: (FolderAssetItem) -> Unit,
     onClearLensJson: () -> Unit,
     onDenoiseMasterToggle: (Boolean) -> Unit,
     onLumaToggle: (Boolean) -> Unit,
@@ -279,11 +324,13 @@ private fun EditorScreen(
     onHighlightToggle: (Boolean) -> Unit,
     onHighlightStrength: (Float) -> Unit,
     onPickDcp: () -> Unit,
+    onSelectDcpFromFolder: (FolderAssetItem) -> Unit,
     onClearDcp: () -> Unit,
     onUseDefaultDcp: () -> Unit,
     onPickCubeLut: () -> Unit,
     onClearCubeLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
+    onBitrateChange: (Int?) -> Unit,
 ) {
     val clip = state.selectedClip
     Box(
@@ -399,6 +446,7 @@ private fun EditorScreen(
                 onPickGcsv = onPickGcsv,
                 onClearGcsv = onClearGcsv,
                 onPickLensJson = onPickLensJson,
+                onSelectLensFromFolder = onSelectLensFromFolder,
                 onClearLensJson = onClearLensJson,
             )
 
@@ -429,6 +477,7 @@ private fun EditorScreen(
             ProfilesAndLutsCard(
                 state = state,
                 onPickDcp = onPickDcp,
+                onSelectDcpFromFolder = onSelectDcpFromFolder,
                 onClearDcp = onClearDcp,
                 onUseDefaultDcp = onUseDefaultDcp,
                 onPickCubeLut = onPickCubeLut,
@@ -455,6 +504,12 @@ private fun EditorScreen(
                     sliderTestTag = "highlight_recovery_slider",
                 )
             }
+
+            // 7. Export Settings (Bitrate)
+            ExportBitrateCard(
+                state = state,
+                onBitrateChange = onBitrateChange,
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
         }
@@ -530,6 +585,7 @@ private fun ColorPipelineCard(
 private fun ProfilesAndLutsCard(
     state: MainUiState,
     onPickDcp: () -> Unit,
+    onSelectDcpFromFolder: (FolderAssetItem) -> Unit,
     onClearDcp: () -> Unit,
     onUseDefaultDcp: () -> Unit,
     onPickCubeLut: () -> Unit,
@@ -555,107 +611,128 @@ private fun ProfilesAndLutsCard(
                 },
             ),
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.label_dcp_profile),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (dcp != null) {
+                            Text(
+                                text = dcp.profileName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val detail = buildString {
+                                if (dcp.hasMatrices) append("Matrices")
+                                if (dcp.hasMatrices && dcp.hasHsvTable) append(" + ")
+                                if (dcp.hasHsvTable) append("3D HSV Look")
+                            }.ifEmpty { "Loaded" }
+                            Text(
+                                text = if (state.isUsingDefaultDcp) "Default · $detail" else detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Text(
+                                text = stringResource(R.string.hint_dcp_default),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    if (state.isLoadingDcp) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else if (dcp != null) {
+                        IconButton(
+                            onClick = onClearDcp,
+                            modifier = Modifier.testTag("clear_dcp_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = stringResource(R.string.cd_clear_dcp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (state.defaultDcpProfile != null) {
+                                TextButton(
+                                    onClick = onUseDefaultDcp,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("use_default_dcp_button"),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.action_use_default_dcp),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onPickDcp,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("import_dcp_button"),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Tune,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_load_dcp), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+                if (state.allDcpOptions.isNotEmpty()) {
                     Text(
-                        text = stringResource(R.string.label_dcp_profile),
+                        text = "Available DCP profiles (${state.allDcpOptions.size})",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (dcp != null) {
-                        Text(
-                            text = dcp.profileName,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val detail = buildString {
-                            if (dcp.hasMatrices) append("Matrices")
-                            if (dcp.hasMatrices && dcp.hasHsvTable) append(" + ")
-                            if (dcp.hasHsvTable) append("3D HSV Look")
-                        }.ifEmpty { "Loaded" }
-                        Text(
-                            text = if (state.isUsingDefaultDcp) "Default · $detail" else detail,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.hint_dcp_default),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (state.isLoadingDcp) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary,
+                    FolderProfileChipRow(
+                        items = state.allDcpOptions,
+                        selectedUri = state.activeDcpUri,
+                        noneLabel = if (state.defaultDcpProfile != null) "Default" else "Embedded",
+                        onSelectNone = if (state.defaultDcpProfile != null) onUseDefaultDcp else onClearDcp,
+                        onSelectItem = onSelectDcpFromFolder,
+                        testTagPrefix = "dcp_folder_chip",
+                        accentSecondary = false,
                     )
-                } else if (dcp != null) {
-                    IconButton(
-                        onClick = onClearDcp,
-                        modifier = Modifier.testTag("clear_dcp_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Close,
-                            contentDescription = stringResource(R.string.cd_clear_dcp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                } else {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (state.defaultDcpProfile != null) {
-                            TextButton(
-                                onClick = onUseDefaultDcp,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("use_default_dcp_button"),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.action_use_default_dcp),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onPickDcp,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("import_dcp_button"),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Tune,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.action_load_dcp), style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
                 }
             }
         }
@@ -1005,7 +1082,7 @@ private fun ExportActionBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} · 10-bit HEVC",
+                        text = "${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} · 10-bit · ${state.effectiveBitrateMbps} Mbps",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

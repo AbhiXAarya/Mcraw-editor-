@@ -23,12 +23,14 @@ import com.example.pipeline.DcpProfileParser
 import com.example.pipeline.DefaultDcpStore
 import com.example.pipeline.DeviceProfile
 import com.example.pipeline.DeviceProfileStore
+import com.example.pipeline.FolderAssetItem
 import com.example.pipeline.GcsvGyroData
 import com.example.pipeline.GcsvParser
 import com.example.pipeline.LibraryClipItem
 import com.example.pipeline.LogCurve
 import com.example.pipeline.McrawLibraryStore
 import com.example.pipeline.McrawPreviewRenderer
+import com.example.pipeline.ProfileLibraryStore
 import com.example.pipeline.RenderSettings
 import com.example.pipeline.TargetGamut
 import kotlinx.coroutines.CancellationException
@@ -92,16 +94,34 @@ data class MainUiState(
     val isLoadingGcsv: Boolean = false,
     val deviceProfile: DeviceProfile? = null,
     val isLoadingDeviceProfile: Boolean = false,
+    val activeLensJsonUri: Uri? = null,
+    // Lens profile (.json) imported files + folder library
+    val importedLensItems: List<FolderAssetItem> = emptyList(),
+    val isImportingLensFiles: Boolean = false,
+    val lensFolderUri: Uri? = null,
+    val lensFolderName: String? = null,
+    val lensFolderItems: List<FolderAssetItem> = emptyList(),
+    val isScanningLensFolder: Boolean = false,
     // DCP & 3D LUT
     val dcpProfile: DcpProfile? = null,
     val defaultDcpProfile: DcpProfile? = null,
+    val activeDcpUri: Uri? = null,
     val isLoadingDcp: Boolean = false,
     val isLoadingDefaultDcp: Boolean = false,
+    // DCP imported files + folder library
+    val importedDcpItems: List<FolderAssetItem> = emptyList(),
+    val isImportingDcpFiles: Boolean = false,
+    val dcpFolderUri: Uri? = null,
+    val dcpFolderName: String? = null,
+    val dcpFolderItems: List<FolderAssetItem> = emptyList(),
+    val isScanningDcpFolder: Boolean = false,
     val isSettingsOpen: Boolean = false,
     val cubeLut: CubeLut3D? = null,
     val isLoadingLut: Boolean = false,
     val lutIntensity: Float = 1.0f,
     // Export & capabilities
+    /** Null = Auto bitrate recommended for clip resolution & FPS; otherwise manual Mbps (15..250). */
+    val exportBitrateMbps: Int? = null,
     val isExporting: Boolean = false,
     val exportProgress: ExportProgress? = null,
     val lastSummary: ExportSummary? = null,
@@ -132,6 +152,22 @@ data class MainUiState(
 
     val activeTemporalFrameWindow: Int
         get() = RenderSettings.temporalPrevFramesForSharpness(temporalSharpness) + 1
+
+    val allDcpOptions: List<FolderAssetItem>
+        get() = importedDcpItems + dcpFolderItems
+
+    val allLensOptions: List<FolderAssetItem>
+        get() = importedLensItems + lensFolderItems
+
+    val recommendedBitrateMbps: Int
+        get() {
+            val info = selectedClip?.info ?: return 80
+            return (HevcVideoEncoder.recommendBitrateBps(info.width, info.height, info.nominalFps) / 1_000_000)
+                .coerceIn(15, 250)
+        }
+
+    val effectiveBitrateMbps: Int
+        get() = exportBitrateMbps ?: recommendedBitrateMbps
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -170,17 +206,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             refreshLibrary()
         }
-        viewModelScope.launch {
-            val defaultDcp = withContext(Dispatchers.IO) {
-                DefaultDcpStore.loadDefault(application)
+        val savedDcpFolderUri = ProfileLibraryStore.loadDcpFolderUri(application)
+        val savedDcpFolderName = ProfileLibraryStore.loadDcpFolderName(application)
+        if (savedDcpFolderUri != null) {
+            _uiState.update {
+                it.copy(
+                    dcpFolderUri = savedDcpFolderUri,
+                    dcpFolderName = savedDcpFolderName,
+                )
             }
-            if (defaultDcp != null) {
-                _uiState.update { current ->
-                    current.copy(
-                        defaultDcpProfile = defaultDcp,
-                        dcpProfile = current.dcpProfile ?: defaultDcp,
-                    )
-                }
+            refreshDcpFolder()
+        }
+        val savedLensFolderUri = ProfileLibraryStore.loadLensFolderUri(application)
+        val savedLensFolderName = ProfileLibraryStore.loadLensFolderName(application)
+        if (savedLensFolderUri != null) {
+            _uiState.update {
+                it.copy(
+                    lensFolderUri = savedLensFolderUri,
+                    lensFolderName = savedLensFolderName,
+                )
+            }
+            refreshLensFolder()
+        }
+        viewModelScope.launch {
+            val (defaultDcp, importedDcp, importedLens) = withContext(Dispatchers.IO) {
+                Triple(
+                    DefaultDcpStore.loadDefault(application),
+                    ProfileLibraryStore.listImportedDcpFiles(application),
+                    ProfileLibraryStore.listImportedLensFiles(application),
+                )
+            }
+            _uiState.update { current ->
+                current.copy(
+                    defaultDcpProfile = defaultDcp,
+                    dcpProfile = current.dcpProfile ?: defaultDcp,
+                    importedDcpItems = importedDcp,
+                    importedLensItems = importedLens,
+                )
             }
         }
     }
@@ -283,6 +345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 previewError = null,
                 isRenderingPreview = false,
                 dcpProfile = it.defaultDcpProfile,
+                activeDcpUri = null,
                 externalGcsv = null,
                 errorMessage = null,
                 lastSummary = null,
@@ -523,6 +586,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         deviceProfile = profile,
+                        activeLensJsonUri = uri,
                         isLoadingDeviceProfile = false,
                         errorMessage = null,
                     )
@@ -538,9 +602,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectLensFromLibrary(item: FolderAssetItem) {
+        onDeviceProfileSelected(item.uri)
+    }
+
     fun clearDeviceProfile() {
         DeviceProfileStore.clearLastProfile(getApplication())
-        _uiState.update { it.copy(deviceProfile = null) }
+        _uiState.update { it.copy(deviceProfile = null, activeLensJsonUri = null) }
+    }
+
+    fun onLensFolderSelected(treeUri: Uri) {
+        val context = getApplication<Application>()
+        val name = ProfileLibraryStore.saveLensFolder(context, treeUri)
+        _uiState.update {
+            it.copy(
+                lensFolderUri = treeUri,
+                lensFolderName = name,
+                errorMessage = null,
+            )
+        }
+        refreshLensFolder()
+    }
+
+    fun clearLensFolder() {
+        ProfileLibraryStore.clearLensFolder(getApplication())
+        _uiState.update {
+            it.copy(
+                lensFolderUri = null,
+                lensFolderName = null,
+                lensFolderItems = emptyList(),
+            )
+        }
+    }
+
+    fun refreshLensFolder() {
+        val folderUri = _uiState.value.lensFolderUri ?: return
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isScanningLensFolder = true) }
+        viewModelScope.launch {
+            val items = withContext(Dispatchers.IO) {
+                ProfileLibraryStore.scanLensJsonFiles(context, folderUri)
+            }
+            _uiState.update {
+                it.copy(
+                    lensFolderItems = items,
+                    isScanningLensFolder = false,
+                )
+            }
+        }
+    }
+
+    fun onImportMultipleLens(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isImportingLensFiles = true, errorMessage = null) }
+        viewModelScope.launch {
+            val (result, updatedList) = withContext(Dispatchers.IO) {
+                val importRes = ProfileLibraryStore.saveImportedLensFiles(context, uris)
+                val fullList = ProfileLibraryStore.listImportedLensFiles(context)
+                importRes to fullList
+            }
+            val err = if (result.failedNames.isNotEmpty()) {
+                "Could not import ${result.failedNames.size} lens file(s): ${result.failedNames.joinToString(", ")}"
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    importedLensItems = updatedList,
+                    isImportingLensFiles = false,
+                    errorMessage = err,
+                )
+            }
+        }
+    }
+
+    fun removeImportedLens(item: FolderAssetItem) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            val updatedList = withContext(Dispatchers.IO) {
+                ProfileLibraryStore.removeImportedLensFile(context, item.uri)
+                ProfileLibraryStore.listImportedLensFiles(context)
+            }
+            _uiState.update { current ->
+                current.copy(
+                    importedLensItems = updatedList,
+                    activeLensJsonUri = if (current.activeLensJsonUri == item.uri) null else current.activeLensJsonUri,
+                )
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -555,7 +705,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             result.onSuccess { profile ->
                 _uiState.update {
-                    it.copy(dcpProfile = profile, isLoadingDcp = false, errorMessage = null)
+                    it.copy(
+                        dcpProfile = profile,
+                        activeDcpUri = uri,
+                        isLoadingDcp = false,
+                        errorMessage = null,
+                    )
                 }
                 refreshPreview()
             }.onFailure { err ->
@@ -569,14 +724,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectDcpFromLibrary(item: FolderAssetItem) {
+        onDcpSelected(item.uri)
+    }
+
     fun clearDcp() {
-        _uiState.update { it.copy(dcpProfile = null) }
+        _uiState.update { it.copy(dcpProfile = null, activeDcpUri = null) }
         refreshPreview()
     }
 
     fun applyDefaultDcp() {
-        _uiState.update { it.copy(dcpProfile = it.defaultDcpProfile) }
+        _uiState.update { it.copy(dcpProfile = it.defaultDcpProfile, activeDcpUri = null) }
         refreshPreview()
+    }
+
+    fun onDcpFolderSelected(treeUri: Uri) {
+        val context = getApplication<Application>()
+        val name = ProfileLibraryStore.saveDcpFolder(context, treeUri)
+        _uiState.update {
+            it.copy(
+                dcpFolderUri = treeUri,
+                dcpFolderName = name,
+                errorMessage = null,
+            )
+        }
+        refreshDcpFolder()
+    }
+
+    fun clearDcpFolder() {
+        ProfileLibraryStore.clearDcpFolder(getApplication())
+        _uiState.update {
+            it.copy(
+                dcpFolderUri = null,
+                dcpFolderName = null,
+                dcpFolderItems = emptyList(),
+            )
+        }
+    }
+
+    fun refreshDcpFolder() {
+        val folderUri = _uiState.value.dcpFolderUri ?: return
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isScanningDcpFolder = true) }
+        viewModelScope.launch {
+            val items = withContext(Dispatchers.IO) {
+                ProfileLibraryStore.scanDcpFiles(context, folderUri)
+            }
+            _uiState.update {
+                it.copy(
+                    dcpFolderItems = items,
+                    isScanningDcpFolder = false,
+                )
+            }
+        }
+    }
+
+    fun onImportMultipleDcp(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isImportingDcpFiles = true, errorMessage = null) }
+        viewModelScope.launch {
+            val (result, updatedList) = withContext(Dispatchers.IO) {
+                val importRes = ProfileLibraryStore.saveImportedDcpFiles(context, uris)
+                val fullList = ProfileLibraryStore.listImportedDcpFiles(context)
+                importRes to fullList
+            }
+            val err = if (result.failedNames.isNotEmpty()) {
+                "Could not import ${result.failedNames.size} .dcp file(s): ${result.failedNames.joinToString(", ")}"
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    importedDcpItems = updatedList,
+                    isImportingDcpFiles = false,
+                    errorMessage = err,
+                )
+            }
+        }
+    }
+
+    fun removeImportedDcp(item: FolderAssetItem) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            val updatedList = withContext(Dispatchers.IO) {
+                ProfileLibraryStore.removeImportedDcpFile(context, item.uri)
+                ProfileLibraryStore.listImportedDcpFiles(context)
+            }
+            _uiState.update { current ->
+                val removedActive = current.activeDcpUri == item.uri
+                current.copy(
+                    importedDcpItems = updatedList,
+                    activeDcpUri = if (removedActive) null else current.activeDcpUri,
+                    dcpProfile = if (removedActive) current.defaultDcpProfile else current.dcpProfile,
+                )
+            }
+            if (_uiState.value.currentScreen == AppScreen.EDITOR) {
+                refreshPreview()
+            }
+        }
     }
 
     fun openSettings() {
@@ -682,6 +928,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return "${baseName}_${gamutTag}_${curveTag}_10bit.mp4"
     }
 
+    fun setExportBitrateMbps(mbps: Int?) {
+        val normalized = mbps?.coerceIn(15, 250)
+        _uiState.update { it.copy(exportBitrateMbps = normalized) }
+    }
+
     fun startExport(outputUri: Uri) {
         val snapshot = _uiState.value
         val clip = snapshot.selectedClip ?: return
@@ -713,6 +964,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lutIntensity = snapshot.lutIntensity,
             externalGyroData = snapshot.externalGcsv,
             deviceProfile = snapshot.deviceProfile,
+            bitrateBpsOverride = snapshot.exportBitrateMbps?.times(1_000_000),
         )
 
         _uiState.update {

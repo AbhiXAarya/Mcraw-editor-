@@ -10,6 +10,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,8 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,8 +68,85 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.pipeline.FolderAssetItem
 import java.util.Locale
 import kotlin.math.roundToInt
+
+@Composable
+fun FolderProfileChipRow(
+    items: List<FolderAssetItem>,
+    selectedUri: android.net.Uri?,
+    noneLabel: String?,
+    onSelectNone: (() -> Unit)?,
+    onSelectItem: (FolderAssetItem) -> Unit,
+    testTagPrefix: String,
+    accentSecondary: Boolean = false,
+) {
+    val activeContainer = if (accentSecondary) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val activeLabel = if (accentSecondary) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (noneLabel != null && onSelectNone != null) {
+            FilterChip(
+                selected = selectedUri == null,
+                onClick = onSelectNone,
+                label = {
+                    Text(
+                        text = noneLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = activeContainer,
+                    selectedLabelColor = activeLabel,
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("${testTagPrefix}_none"),
+            )
+        }
+        items.forEachIndexed { idx, item ->
+            val label = if (item.folderLabel.isNotBlank()) {
+                "${item.folderLabel}/${item.shortLabel}"
+            } else {
+                item.shortLabel
+            }
+            FilterChip(
+                selected = selectedUri == item.uri,
+                onClick = { onSelectItem(item) },
+                label = {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = activeContainer,
+                    selectedLabelColor = activeLabel,
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("${testTagPrefix}_$idx"),
+            )
+        }
+    }
+}
 
 @Composable
 fun FramePreviewCard(
@@ -255,6 +335,7 @@ fun GyroSectionCard(
     onPickGcsv: () -> Unit,
     onClearGcsv: () -> Unit,
     onPickLensJson: () -> Unit,
+    onSelectLensFromFolder: (FolderAssetItem) -> Unit,
     onClearLensJson: () -> Unit,
 ) {
     val gcsv = state.externalGcsv
@@ -402,78 +483,110 @@ fun GyroSectionCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    border = BorderStroke(
+                        1.dp,
+                        if (profile != null) {
+                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
+                    ),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                text = stringResource(R.string.label_lens_profile_json),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = profile?.let {
-                                    String.format(
-                                        Locale.US,
-                                        "%s (%.1f° · %.1fms)",
-                                        it.deviceName,
-                                        it.horizontalFovDeg,
-                                        it.frameReadoutTimeMs,
-                                    )
-                                } ?: "Optional · default 68.0° / 12.0ms",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (state.isLoadingDeviceProfile) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.secondary,
-                            )
-                        } else {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (profile != null) {
-                                    IconButton(
-                                        onClick = onClearLensJson,
-                                        modifier = Modifier.testTag("clear_device_json_button"),
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.label_lens_profile_json),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = profile?.let {
+                                        String.format(
+                                            Locale.US,
+                                            "%s (%.1f° · %.1fms)",
+                                            it.deviceName,
+                                            it.horizontalFovDeg,
+                                            it.frameReadoutTimeMs,
+                                        )
+                                    } ?: "Optional · default 68.0° / 12.0ms",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (profile != null) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (state.isLoadingDeviceProfile) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            } else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (profile != null) {
+                                        IconButton(
+                                            onClick = onClearLensJson,
+                                            modifier = Modifier.testTag("clear_device_json_button"),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Close,
+                                                contentDescription = stringResource(R.string.cd_clear_device_json),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onPickLensJson,
+                                        enabled = !state.isExporting,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("select_device_json_button"),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        shape = RoundedCornerShape(10.dp),
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Close,
-                                            contentDescription = stringResource(R.string.cd_clear_device_json),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp),
+                                        Text(
+                                            text = if (profile != null) "Browse" else "Add .json",
+                                            style = MaterialTheme.typography.labelMedium,
                                         )
                                     }
                                 }
-                                OutlinedButton(
-                                    onClick = onPickLensJson,
-                                    enabled = !state.isExporting,
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("select_device_json_button"),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                    shape = RoundedCornerShape(10.dp),
-                                ) {
-                                    Text(
-                                        text = if (profile != null) "Change" else "Add .json",
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                }
                             }
+                        }
+                        if (state.allLensOptions.isNotEmpty()) {
+                            Text(
+                                text = "Available lens profiles (${state.allLensOptions.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FolderProfileChipRow(
+                                items = state.allLensOptions,
+                                selectedUri = state.activeLensJsonUri,
+                                noneLabel = "Default",
+                                onSelectNone = onClearLensJson,
+                                onSelectItem = onSelectLensFromFolder,
+                                testTagPrefix = "lens_folder_chip",
+                                accentSecondary = true,
+                            )
                         }
                     }
                 }
@@ -602,8 +715,9 @@ fun AdvancedDenoiseCard(
                                     )
                                     val frames = state.activeTemporalFrameWindow
                                     val tag = when (frames) {
-                                        4 -> "4 frames · Cleanest"
-                                        3 -> "3 frames · Balanced"
+                                        8 -> "8 frames · Max Clean"
+                                        6 -> "6 frames · Clean"
+                                        4 -> "4 frames · Balanced"
                                         else -> "2 frames · Sharpest"
                                     }
                                     Text(
@@ -694,6 +808,199 @@ fun AdvancedDenoiseCard(
     }
 }
 
+@Composable
+fun ExportBitrateCard(
+    state: MainUiState,
+    onBitrateChange: (Int?) -> Unit,
+) {
+    val presets = listOf(25, 50, 80, 120, 160, 200)
+    val isAuto = state.exportBitrateMbps == null
+    val effectiveMbps = state.effectiveBitrateMbps
+
+    StudioCard(
+        title = stringResource(R.string.section_export_settings),
+        icon = Icons.Outlined.Movie,
+        trailing = {
+            StatusPill(
+                label = if (isAuto) "AUTO · $effectiveMbps Mbps" else "$effectiveMbps Mbps",
+                dotColor = MaterialTheme.colorScheme.secondary,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+            )
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.label_export_bitrate),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = if (isAuto) {
+                        "Recommended: $effectiveMbps Mbps"
+                    } else {
+                        "Manual: $effectiveMbps Mbps"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text(
+                text = stringResource(R.string.desc_export_bitrate),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = isAuto,
+                    onClick = { onBitrateChange(null) },
+                    enabled = !state.isExporting,
+                    label = {
+                        Text(
+                            text = "${stringResource(R.string.label_bitrate_auto)} (${state.recommendedBitrateMbps})",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("bitrate_chip_auto"),
+                )
+                presets.forEach { preset ->
+                    FilterChip(
+                        selected = state.exportBitrateMbps == preset,
+                        onClick = { onBitrateChange(preset) },
+                        enabled = !state.isExporting,
+                        label = {
+                            Text(
+                                text = "$preset Mbps",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("bitrate_chip_$preset"),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "FINE BITRATE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "$effectiveMbps Mbps (15–250)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            Slider(
+                value = effectiveMbps.toFloat(),
+                onValueChange = { onBitrateChange(it.roundToInt().coerceIn(15, 250)) },
+                valueRange = 15f..250f,
+                enabled = !state.isExporting,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("export_bitrate_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ImportedProfileList(
+    items: List<FolderAssetItem>,
+    emptyHint: String,
+    accentSecondary: Boolean,
+    enabled: Boolean,
+    onRemove: (FolderAssetItem) -> Unit,
+    testTagPrefix: String,
+) {
+    if (items.isEmpty()) {
+        Text(
+            text = emptyHint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items.forEachIndexed { idx, item ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (accentSecondary) {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
+                    } else {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                    },
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = item.displayName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = { onRemove(item) },
+                        enabled = enabled,
+                        modifier = Modifier.testTag("${testTagPrefix}_remove_$idx"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = stringResource(R.string.cd_remove_imported_profile),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsBottomSheet(
@@ -703,8 +1010,16 @@ fun SettingsBottomSheet(
     onClearLibraryFolder: () -> Unit,
     onPickDefaultDcp: () -> Unit,
     onClearDefaultDcp: () -> Unit,
+    onImportMultipleDcp: () -> Unit,
+    onRemoveImportedDcp: (FolderAssetItem) -> Unit,
+    onPickDcpFolder: () -> Unit,
+    onClearDcpFolder: () -> Unit,
     onPickDeviceJson: () -> Unit,
     onClearDeviceJson: () -> Unit,
+    onImportMultipleLens: () -> Unit,
+    onRemoveImportedLens: (FolderAssetItem) -> Unit,
+    onPickLensFolder: () -> Unit,
+    onClearLensFolder: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -969,20 +1284,153 @@ fun SettingsBottomSheet(
                             }
                         }
                     }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // Multi-file Imported .dcp Profiles
+                    Text(
+                        text = stringResource(R.string.label_imported_dcp_files),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.desc_imported_dcp_files),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ImportedProfileList(
+                        items = state.importedDcpItems,
+                        emptyHint = stringResource(R.string.hint_imported_dcp_none),
+                        accentSecondary = false,
+                        enabled = !state.isExporting,
+                        onRemove = onRemoveImportedDcp,
+                        testTagPrefix = "imported_dcp",
+                    )
+                    OutlinedButton(
+                        onClick = onImportMultipleDcp,
+                        enabled = !state.isImportingDcpFiles && !state.isExporting,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_import_multi_dcp_button"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        if (state.isImportingDcpFiles) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_import_dcp_files),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // DCP Profiles Folder (multiple .dcp files selectable in editor)
+                    Text(
+                        text = stringResource(R.string.label_dcp_folder),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.desc_dcp_folder),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = state.dcpFolderName?.let {
+                            "$it (${state.dcpFolderItems.size} .dcp files)"
+                        } ?: stringResource(R.string.hint_dcp_folder_none),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (state.dcpFolderUri != null) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickDcpFolder,
+                            enabled = !state.isExporting,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_pick_dcp_folder_button"),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(
+                                    if (state.dcpFolderUri != null) {
+                                        R.string.action_change_folder
+                                    } else {
+                                        R.string.action_select_dcp_folder
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (state.dcpFolderUri != null) {
+                            OutlinedButton(
+                                onClick = onClearDcpFolder,
+                                enabled = !state.isExporting,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_clear_dcp_folder_button"),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_remove),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // 3. Saved Lens Profile (.json)
+            // 3. Saved Lens Profile (.json) & Lens Profiles Folder
             val deviceProfile = state.deviceProfile
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.lensFolderUri != null) {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    },
+                ),
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.label_default_device_json),
@@ -1030,6 +1478,132 @@ fun SettingsBottomSheet(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("settings_clear_device_json_button"),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_remove),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // Multi-file Imported Lens .json Profiles
+                    Text(
+                        text = stringResource(R.string.label_imported_lens_files),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.desc_imported_lens_files),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ImportedProfileList(
+                        items = state.importedLensItems,
+                        emptyHint = stringResource(R.string.hint_imported_lens_none),
+                        accentSecondary = true,
+                        enabled = !state.isExporting,
+                        onRemove = onRemoveImportedLens,
+                        testTagPrefix = "imported_lens",
+                    )
+                    OutlinedButton(
+                        onClick = onImportMultipleLens,
+                        enabled = !state.isImportingLensFiles && !state.isExporting,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_import_multi_lens_button"),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        if (state.isImportingLensFiles) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_import_lens_files),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // Lens Profiles Folder (multiple .json files selectable in editor)
+                    Text(
+                        text = stringResource(R.string.label_lens_folder),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.desc_lens_folder),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = state.lensFolderName?.let {
+                            "$it (${state.lensFolderItems.size} .json files)"
+                        } ?: stringResource(R.string.hint_lens_folder_none),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (state.lensFolderUri != null) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickLensFolder,
+                            enabled = !state.isExporting,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_pick_lens_folder_button"),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(
+                                    if (state.lensFolderUri != null) {
+                                        R.string.action_change_folder
+                                    } else {
+                                        R.string.action_select_lens_folder
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (state.lensFolderUri != null) {
+                            OutlinedButton(
+                                onClick = onClearLensFolder,
+                                enabled = !state.isExporting,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_clear_lens_folder_button"),
                                 shape = RoundedCornerShape(10.dp),
                             ) {
                                 Text(
