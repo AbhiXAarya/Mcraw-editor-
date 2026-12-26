@@ -4,15 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import androidx.core.net.toUri
-import java.io.File
 
 data class FolderAssetItem(
     val uri: Uri,
     val displayName: String,
     val folderLabel: String = "",
-    val isImportedCopy: Boolean = false,
 ) {
     /** Friendly chip label without the file extension. */
     val shortLabel: String
@@ -20,28 +17,70 @@ data class FolderAssetItem(
 }
 
 /**
- * Zero-permission Storage Access Framework folder library and multi-file importer for profile
- * assets (`.dcp` camera profiles and `.json` lens profiles for ISZ, aspect ratios, front/main cams).
- * Uses OpenDocumentTree / OpenMultipleDocuments + app-private filesDir with zero broad storage permissions.
+ * Zero-permission Storage Access Framework folder libraries for:
+ *  - Export Output Folder (writable destination for rendered 10-bit HEVC MP4 files)
+ *  - DCP Profiles Folder (`.dcp` files selectable per clip inside the editor)
+ *  - Lens Profiles Folder (`.json` files for ISZ, aspect ratios, front/main cams)
+ * Uses OpenDocumentTree + takePersistableUriPermission with zero broad storage permissions.
  */
 object ProfileLibraryStore {
     private const val PREFS_DCP = "rawcine_dcp_library"
     private const val PREFS_LENS = "rawcine_lens_library"
+    private const val PREFS_EXPORT = "rawcine_export_folder"
     private const val KEY_TREE_URI = "folder_tree_uri"
     private const val KEY_FOLDER_NAME = "folder_display_name"
-    private const val DIR_IMPORTED_DCP = "imported_dcp"
-    private const val DIR_IMPORTED_LENS = "imported_lens"
     private const val MAX_SCAN_DEPTH = 2
     private const val MAX_FILES = 200
-    private const val MAX_IMPORT_BYTES = 16 * 1024 * 1024 // 16 MB safety guard per profile
 
-    data class MultiImportResult(
-        val imported: List<FolderAssetItem>,
-        val failedNames: List<String>,
-    )
+    // --- Export Output Folder (read + write) ---
+
+    fun saveExportFolder(context: Context, treeUri: Uri): String =
+        saveFolder(
+            context = context,
+            prefsName = PREFS_EXPORT,
+            treeUri = treeUri,
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+
+    fun loadExportFolderUri(context: Context): Uri? =
+        loadFolderUri(context, PREFS_EXPORT)
+
+    fun loadExportFolderName(context: Context): String? =
+        loadFolderName(context, PREFS_EXPORT)
+
+    fun clearExportFolder(context: Context) =
+        clearFolder(
+            context = context,
+            prefsName = PREFS_EXPORT,
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+
+    /**
+     * Creates a new MP4 document directly inside the configured Export Output Folder.
+     * Returns null if no folder is set, permission was revoked, or creation fails,
+     * so callers can cleanly fall back to the SAF CreateDocument picker.
+     */
+    fun createExportFileUri(context: Context, displayName: String): Uri? {
+        val treeUri = loadExportFolderUri(context) ?: return null
+        return runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val safeName = displayName
+                .replace(Regex("[/\\\\:*?\"<>|]"), "_")
+                .ifBlank { "rawcine_export_10bit.mp4" }
+            DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                "video/mp4",
+                safeName,
+            )
+        }.getOrNull()
+    }
+
+    // --- DCP Profiles Folder (read-only) ---
 
     fun saveDcpFolder(context: Context, treeUri: Uri): String =
-        saveFolder(context, PREFS_DCP, treeUri)
+        saveFolder(context, PREFS_DCP, treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
     fun loadDcpFolderUri(context: Context): Uri? =
         loadFolderUri(context, PREFS_DCP)
@@ -50,44 +89,15 @@ object ProfileLibraryStore {
         loadFolderName(context, PREFS_DCP)
 
     fun clearDcpFolder(context: Context) =
-        clearFolder(context, PREFS_DCP)
+        clearFolder(context, PREFS_DCP, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
     fun scanDcpFiles(context: Context, treeUri: Uri): List<FolderAssetItem> =
         scanByExtension(context, treeUri, ".dcp")
 
-    fun saveImportedDcpFiles(context: Context, uris: List<Uri>): MultiImportResult {
-        val dir = ensureImportDir(context, DIR_IMPORTED_DCP)
-        val imported = ArrayList<FolderAssetItem>()
-        val failed = ArrayList<String>()
-
-        for (uri in uris) {
-            val rawName = querySingleDisplayName(context, uri) ?: "profile.dcp"
-            val result = runCatching {
-                val bytes = readLimitedBytes(context, uri, MAX_IMPORT_BYTES)
-                // Validate binary DNG DCP structure before saving
-                DcpProfileParser.parseBytes(bytes, rawName)
-                val targetFile = writeUniqueFile(dir, rawName, ".dcp", bytes)
-                FolderAssetItem(
-                    uri = Uri.fromFile(targetFile),
-                    displayName = targetFile.name,
-                    folderLabel = "Imported",
-                    isImportedCopy = true,
-                )
-            }
-            result.onSuccess { imported.add(it) }
-                .onFailure { failed.add(rawName) }
-        }
-        return MultiImportResult(imported = imported, failedNames = failed)
-    }
-
-    fun listImportedDcpFiles(context: Context): List<FolderAssetItem> =
-        listImportedFiles(context, DIR_IMPORTED_DCP, ".dcp")
-
-    fun removeImportedDcpFile(context: Context, uri: Uri): Boolean =
-        removeImportedFile(context, DIR_IMPORTED_DCP, uri)
+    // --- Lens Profiles Folder (.json, read-only) ---
 
     fun saveLensFolder(context: Context, treeUri: Uri): String =
-        saveFolder(context, PREFS_LENS, treeUri)
+        saveFolder(context, PREFS_LENS, treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
     fun loadLensFolderUri(context: Context): Uri? =
         loadFolderUri(context, PREFS_LENS)
@@ -96,124 +106,14 @@ object ProfileLibraryStore {
         loadFolderName(context, PREFS_LENS)
 
     fun clearLensFolder(context: Context) =
-        clearFolder(context, PREFS_LENS)
+        clearFolder(context, PREFS_LENS, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
     fun scanLensJsonFiles(context: Context, treeUri: Uri): List<FolderAssetItem> =
         scanByExtension(context, treeUri, ".json")
 
-    fun saveImportedLensFiles(context: Context, uris: List<Uri>): MultiImportResult {
-        val dir = ensureImportDir(context, DIR_IMPORTED_LENS)
-        val imported = ArrayList<FolderAssetItem>()
-        val failed = ArrayList<String>()
+    // --- Internal SAF Helpers ---
 
-        for (uri in uris) {
-            val rawName = querySingleDisplayName(context, uri) ?: "lens_profile.json"
-            val result = runCatching {
-                val bytes = readLimitedBytes(context, uri, MAX_IMPORT_BYTES)
-                val jsonText = bytes.toString(Charsets.UTF_8)
-                // Validate Gyroflow / OpenCV lens profile JSON before saving
-                DeviceProfileStore.parseJsonString(jsonText, fallbackName = rawName.substringBeforeLast('.'))
-                val targetFile = writeUniqueFile(dir, rawName, ".json", bytes)
-                FolderAssetItem(
-                    uri = Uri.fromFile(targetFile),
-                    displayName = targetFile.name,
-                    folderLabel = "Imported",
-                    isImportedCopy = true,
-                )
-            }
-            result.onSuccess { imported.add(it) }
-                .onFailure { failed.add(rawName) }
-        }
-        return MultiImportResult(imported = imported, failedNames = failed)
-    }
-
-    fun listImportedLensFiles(context: Context): List<FolderAssetItem> =
-        listImportedFiles(context, DIR_IMPORTED_LENS, ".json")
-
-    fun removeImportedLensFile(context: Context, uri: Uri): Boolean =
-        removeImportedFile(context, DIR_IMPORTED_LENS, uri)
-
-    private fun ensureImportDir(context: Context, dirName: String): File =
-        File(context.filesDir, dirName).apply { if (!exists()) mkdirs() }
-
-    private fun listImportedFiles(context: Context, dirName: String, extension: String): List<FolderAssetItem> {
-        val dir = File(context.filesDir, dirName)
-        if (!dir.exists() || !dir.isDirectory) return emptyList()
-        val lowerExt = extension.lowercase()
-        return dir.listFiles()
-            ?.filter { it.isFile && it.name.lowercase().endsWith(lowerExt) }
-            ?.sortedBy { it.name.lowercase() }
-            ?.map { file ->
-                FolderAssetItem(
-                    uri = Uri.fromFile(file),
-                    displayName = file.name,
-                    folderLabel = "Imported",
-                    isImportedCopy = true,
-                )
-            }
-            ?: emptyList()
-    }
-
-    private fun removeImportedFile(context: Context, dirName: String, uri: Uri): Boolean {
-        if (uri.scheme != "file") return false
-        val path = uri.path ?: return false
-        val dir = File(context.filesDir, dirName).canonicalFile
-        val target = File(path).canonicalFile
-        // Strict containment check so only files inside the app-private import folder can be deleted
-        if (target.parentFile != dir) return false
-        return target.exists() && target.delete()
-    }
-
-    private fun readLimitedBytes(context: Context, uri: Uri, maxBytes: Int): ByteArray {
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            val bytes = input.readBytes()
-            require(bytes.isNotEmpty()) { "Empty file" }
-            require(bytes.size <= maxBytes) { "File exceeds maximum size of ${maxBytes / (1024 * 1024)} MB" }
-            return bytes
-        } ?: throw IllegalStateException("Cannot open selected file")
-    }
-
-    private fun writeUniqueFile(dir: File, rawName: String, requiredExt: String, bytes: ByteArray): File {
-        val sanitizedBase = rawName
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .let { if (it.lowercase().endsWith(requiredExt)) it.dropLast(requiredExt.length) else it }
-            .replace(Regex("[^A-Za-z0-9._()\\- ]"), "_")
-            .trim()
-            .trim('.')
-            .ifBlank { "profile" }
-            .take(80)
-
-        var candidate = File(dir, "$sanitizedBase$requiredExt")
-        var suffix = 2
-        while (candidate.exists()) {
-            // If exact duplicate content exists, reuse it instead of cluttering the list
-            val existingBytes = runCatching { candidate.readBytes() }.getOrNull()
-            if (existingBytes != null && existingBytes.contentEquals(bytes)) {
-                return candidate
-            }
-            candidate = File(dir, "${sanitizedBase}_$suffix$requiredExt")
-            suffix++
-        }
-        candidate.writeBytes(bytes)
-        return candidate
-    }
-
-    private fun querySingleDisplayName(context: Context, uri: Uri): String? =
-        runCatching {
-            context.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
-            }
-        }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
-
-    private fun saveFolder(context: Context, prefsName: String, treeUri: Uri): String {
-        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+    private fun saveFolder(context: Context, prefsName: String, treeUri: Uri, flags: Int): String {
         runCatching {
             context.contentResolver.takePersistableUriPermission(treeUri, flags)
         }
@@ -237,14 +137,11 @@ object ProfileLibraryStore {
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
             .getString(KEY_FOLDER_NAME, null)
 
-    private fun clearFolder(context: Context, prefsName: String) {
+    private fun clearFolder(context: Context, prefsName: String, flags: Int) {
         val existing = loadFolderUri(context, prefsName)
         if (existing != null) {
             runCatching {
-                context.contentResolver.releasePersistableUriPermission(
-                    existing,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
+                context.contentResolver.releasePersistableUriPermission(existing, flags)
             }
         }
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)

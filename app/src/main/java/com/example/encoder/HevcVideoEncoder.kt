@@ -84,7 +84,11 @@ data class ExportRequest(
     val stabilizationEnabled: Boolean = true,
     val smoothness: Float = 0.5f,
     val readoutTimeMs: Float = 15.0f,
-    val maxZoomPercent: Float = 120.0f,
+    val maxZoomPercent: Float = 125.0f,
+    val lowPassHz: Float = 0.0f,
+    val horizonLockAmount: Float = 0.0f,
+    val syncOffsetMs: Float = 0.0f,
+    val imuOrientation: String = "XYZ",
     val exposureOffsetEv: Float = 0f,
     val dcpProfile: DcpProfile? = null,
     val cubeLut: CubeLut3D? = null,
@@ -747,8 +751,15 @@ class HevcVideoEncoder(
                     val useStabilization = request.stabilizationEnabled && (hasEmbeddedV6Gyro || externalGcsv != null)
 
                     if (useStabilization) {
+                        if (!gyroEngine.isGyroflowCoreLinked) {
+                            throw com.example.nativebridge.GyroflowException(
+                                com.example.nativebridge.GyroflowStatus.ENGINE_UNAVAILABLE,
+                                "Gyroflow Core (libgyroflow_core.so) is not bundled in this build. Turn off stabilization or use the GitHub Actions APK.",
+                            )
+                        }
+                        val manualSyncOffsetNs = (request.syncOffsetMs.toDouble() * 1_000_000.0).toLong()
                         if (hasEmbeddedV6Gyro) {
-                            // Existing MotionCam v6 embedded gyro workflow (unchanged)
+                            // MotionCam v6 embedded gyro workflow powered by Gyroflow core
                             val gyroSamples = reader.loadGyroSamples(container.gyroSampleCount)
                             val accelSamples = if (container.accelSampleCount > 0) {
                                 reader.loadAccelSamples(container.accelSampleCount)
@@ -763,12 +774,19 @@ class HevcVideoEncoder(
                                 readoutTimeMs = request.readoutTimeMs.toDouble(),
                                 smoothness = request.smoothness.toDouble(),
                                 maxZoomPercent = request.maxZoomPercent.toDouble(),
+                                lowPassHz = request.lowPassHz.toDouble(),
+                                horizonLockAmount = request.horizonLockAmount.toDouble(),
                                 rowBands = RawGlPipeline.MAX_ROW_BANDS,
                             )
                             request.lensCalibration?.let { gyroEngine.setLensCalibration(it) }
-                            gyroEngine.loadImuSamples(gyroSamples, accelSamples)
+                            gyroEngine.loadImuSamples(
+                                gyroSamples = gyroSamples,
+                                accelSamples = accelSamples,
+                                syncOffsetNs = manualSyncOffsetNs,
+                                imuOrientation = request.imuOrientation,
+                            )
                         } else if (externalGcsv != null) {
-                            // Automated fallback path: .gcsv + optional device .json (or safe smartphone default)
+                            // External .gcsv + lens profile .json from folder
                             val profile = request.deviceProfile ?: DeviceProfile.DEFAULT
                             val readoutMs = if (!profile.isDefault) {
                                 profile.frameReadoutTimeMs
@@ -796,10 +814,17 @@ class HevcVideoEncoder(
                                 readoutTimeMs = readoutMs,
                                 smoothness = request.smoothness.toDouble(),
                                 maxZoomPercent = request.maxZoomPercent.toDouble(),
+                                lowPassHz = request.lowPassHz.toDouble(),
+                                horizonLockAmount = request.horizonLockAmount.toDouble(),
                                 rowBands = RawGlPipeline.MAX_ROW_BANDS,
                             )
                             gyroEngine.setLensCalibration(lens)
-                            gyroEngine.loadImuSamples(alignedGyro, alignedAccel, autoSyncOffsetNs)
+                            gyroEngine.loadImuSamples(
+                                gyroSamples = alignedGyro,
+                                accelSamples = alignedAccel,
+                                syncOffsetNs = autoSyncOffsetNs + manualSyncOffsetNs,
+                                imuOrientation = request.imuOrientation,
+                            )
                         }
                     }
 

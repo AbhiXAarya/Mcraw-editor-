@@ -12,7 +12,6 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 # Points to the cloned Gyroflow core crate inside app/src/main/cpp/third_party/gyroflow
 gyroflow-core = { path = "../gyroflow/src/core", default-features = false }
-nalgebra = "0.33"
 
 [profile.release]
 opt-level = 3

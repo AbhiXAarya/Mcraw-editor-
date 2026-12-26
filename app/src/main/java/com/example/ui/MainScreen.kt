@@ -108,19 +108,11 @@ fun MainScreen(
         }
     }
 
-    val pickDcpLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            viewModel.onDcpSelected(uri)
-        }
-    }
-
-    val pickDefaultDcpLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            viewModel.onDefaultDcpSelected(uri)
+    val pickExportFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.onExportFolderSelected(treeUri)
         }
     }
 
@@ -140,14 +132,6 @@ fun MainScreen(
         }
     }
 
-    val pickDeviceJsonLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            viewModel.onDeviceProfileSelected(uri)
-        }
-    }
-
     val pickDcpFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { treeUri ->
@@ -164,22 +148,6 @@ fun MainScreen(
         }
     }
 
-    val pickMultipleDcpLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.onImportMultipleDcp(uris)
-        }
-    }
-
-    val pickMultipleLensLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.onImportMultipleLens(uris)
-        }
-    }
-
     BackHandler(enabled = state.currentScreen == AppScreen.EDITOR && !state.isSettingsOpen) {
         viewModel.backToLibrary()
     }
@@ -193,7 +161,9 @@ fun MainScreen(
                 ExportActionBar(
                     state = state,
                     onExportClick = {
-                        createMp4Launcher.launch(viewModel.suggestedOutputFilename())
+                        viewModel.exportToConfiguredFolderOrFallback { filename ->
+                            createMp4Launcher.launch(filename)
+                        }
                     },
                     onPickMcrawClick = {
                         pickMcrawLauncher.launch(arrayOf("*/*"))
@@ -239,9 +209,14 @@ fun MainScreen(
                         onRefreshPreview = viewModel::refreshPreview,
                         onStabilizationToggle = viewModel::setStabilizationEnabled,
                         onSmoothness = viewModel::setSmoothness,
+                        onMaxZoomChange = viewModel::setMaxZoomPercent,
+                        onLowPassChange = viewModel::setLowPassHz,
+                        onHorizonLockToggle = viewModel::setHorizonLockEnabled,
+                        onHorizonLockAmountChange = viewModel::setHorizonLockAmount,
+                        onSyncOffsetChange = viewModel::setSyncOffsetMs,
+                        onImuOrientationChange = viewModel::setImuOrientation,
                         onPickGcsv = { pickGcsvLauncher.launch(arrayOf("*/*")) },
                         onClearGcsv = viewModel::clearGcsv,
-                        onPickLensJson = { pickDeviceJsonLauncher.launch(arrayOf("*/*")) },
                         onSelectLensFromFolder = viewModel::selectLensFromLibrary,
                         onClearLensJson = viewModel::clearDeviceProfile,
                         onDenoiseMasterToggle = viewModel::setDenoiseEnabled,
@@ -257,10 +232,8 @@ fun MainScreen(
                         onSelectCurve = viewModel::selectLogCurve,
                         onHighlightToggle = viewModel::setHighlightRecoveryEnabled,
                         onHighlightStrength = viewModel::setHighlightRecoveryStrength,
-                        onPickDcp = { pickDcpLauncher.launch(arrayOf("*/*")) },
                         onSelectDcpFromFolder = viewModel::selectDcpFromLibrary,
                         onClearDcp = viewModel::clearDcp,
-                        onUseDefaultDcp = viewModel::applyDefaultDcp,
                         onPickCubeLut = { pickCubeLutLauncher.launch(arrayOf("*/*")) },
                         onClearCubeLut = viewModel::clearCubeLut,
                         onLutIntensityChange = viewModel::setLutIntensity,
@@ -277,16 +250,10 @@ fun MainScreen(
             onDismiss = viewModel::closeSettings,
             onPickLibraryFolder = { pickFolderLauncher.launch(null) },
             onClearLibraryFolder = viewModel::clearLibraryFolder,
-            onPickDefaultDcp = { pickDefaultDcpLauncher.launch(arrayOf("*/*")) },
-            onClearDefaultDcp = viewModel::clearDefaultDcp,
-            onImportMultipleDcp = { pickMultipleDcpLauncher.launch(arrayOf("*/*")) },
-            onRemoveImportedDcp = viewModel::removeImportedDcp,
+            onPickExportFolder = { pickExportFolderLauncher.launch(null) },
+            onClearExportFolder = viewModel::clearExportFolder,
             onPickDcpFolder = { pickDcpFolderLauncher.launch(null) },
             onClearDcpFolder = viewModel::clearDcpFolder,
-            onPickDeviceJson = { pickDeviceJsonLauncher.launch(arrayOf("*/*")) },
-            onClearDeviceJson = viewModel::clearDeviceProfile,
-            onImportMultipleLens = { pickMultipleLensLauncher.launch(arrayOf("*/*")) },
-            onRemoveImportedLens = viewModel::removeImportedLens,
             onPickLensFolder = { pickLensFolderLauncher.launch(null) },
             onClearLensFolder = viewModel::clearLensFolder,
         )
@@ -305,9 +272,14 @@ private fun EditorScreen(
     onRefreshPreview: () -> Unit,
     onStabilizationToggle: (Boolean) -> Unit,
     onSmoothness: (Float) -> Unit,
+    onMaxZoomChange: (Float) -> Unit,
+    onLowPassChange: (Float) -> Unit,
+    onHorizonLockToggle: (Boolean) -> Unit,
+    onHorizonLockAmountChange: (Float) -> Unit,
+    onSyncOffsetChange: (Float) -> Unit,
+    onImuOrientationChange: (String) -> Unit,
     onPickGcsv: () -> Unit,
     onClearGcsv: () -> Unit,
-    onPickLensJson: () -> Unit,
     onSelectLensFromFolder: (FolderAssetItem) -> Unit,
     onClearLensJson: () -> Unit,
     onDenoiseMasterToggle: (Boolean) -> Unit,
@@ -323,10 +295,8 @@ private fun EditorScreen(
     onSelectCurve: (LogCurve) -> Unit,
     onHighlightToggle: (Boolean) -> Unit,
     onHighlightStrength: (Float) -> Unit,
-    onPickDcp: () -> Unit,
     onSelectDcpFromFolder: (FolderAssetItem) -> Unit,
     onClearDcp: () -> Unit,
-    onUseDefaultDcp: () -> Unit,
     onPickCubeLut: () -> Unit,
     onClearCubeLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
@@ -438,16 +408,22 @@ private fun EditorScreen(
                 onRefreshPreview = onRefreshPreview,
             )
 
-            // 2. Gyro Stabilization (with nested .gcsv + Lens Profile .json)
+            // 2. Gyroflow Stabilization (core controls + nested .gcsv & Lens Folder .json)
             GyroSectionCard(
                 state = state,
                 onStabilizationToggle = onStabilizationToggle,
                 onSmoothness = onSmoothness,
+                onMaxZoomChange = onMaxZoomChange,
+                onLowPassChange = onLowPassChange,
+                onHorizonLockToggle = onHorizonLockToggle,
+                onHorizonLockAmountChange = onHorizonLockAmountChange,
+                onSyncOffsetChange = onSyncOffsetChange,
+                onImuOrientationChange = onImuOrientationChange,
                 onPickGcsv = onPickGcsv,
                 onClearGcsv = onClearGcsv,
-                onPickLensJson = onPickLensJson,
                 onSelectLensFromFolder = onSelectLensFromFolder,
                 onClearLensJson = onClearLensJson,
+                onOpenSettings = onOpenSettings,
             )
 
             // 3. Advanced Noise Reduction (Luma / Chroma / Temporal + Sharpness)
@@ -473,13 +449,12 @@ private fun EditorScreen(
                 onSelectCurve = onSelectCurve,
             )
 
-            // 5. DCP Profile & .cube 3D LUT
+            // 5. DCP Profile Folder & .cube 3D LUT
             ProfilesAndLutsCard(
                 state = state,
-                onPickDcp = onPickDcp,
                 onSelectDcpFromFolder = onSelectDcpFromFolder,
                 onClearDcp = onClearDcp,
-                onUseDefaultDcp = onUseDefaultDcp,
+                onOpenSettings = onOpenSettings,
                 onPickCubeLut = onPickCubeLut,
                 onClearCubeLut = onClearCubeLut,
                 onLutIntensityChange = onLutIntensityChange,
@@ -584,10 +559,9 @@ private fun ColorPipelineCard(
 @Composable
 private fun ProfilesAndLutsCard(
     state: MainUiState,
-    onPickDcp: () -> Unit,
     onSelectDcpFromFolder: (FolderAssetItem) -> Unit,
     onClearDcp: () -> Unit,
-    onUseDefaultDcp: () -> Unit,
+    onOpenSettings: () -> Unit,
     onPickCubeLut: () -> Unit,
     onClearCubeLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
@@ -647,7 +621,7 @@ private fun ProfilesAndLutsCard(
                                 if (dcp.hasHsvTable) append("3D HSV Look")
                             }.ifEmpty { "Loaded" }
                             Text(
-                                text = if (state.isUsingDefaultDcp) "Default · $detail" else detail,
+                                text = detail,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -680,59 +654,47 @@ private fun ProfilesAndLutsCard(
                                 modifier = Modifier.size(18.dp),
                             )
                         }
-                    } else {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            if (state.defaultDcpProfile != null) {
-                                TextButton(
-                                    onClick = onUseDefaultDcp,
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("use_default_dcp_button"),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.action_use_default_dcp),
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = onPickDcp,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("import_dcp_button"),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Tune,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.action_load_dcp), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
                     }
                 }
-                if (state.allDcpOptions.isNotEmpty()) {
+                if (state.dcpFolderItems.isNotEmpty()) {
                     Text(
-                        text = "Available DCP profiles (${state.allDcpOptions.size})",
+                        text = "From ${state.dcpFolderName ?: "DCP folder"} (${state.dcpFolderItems.size})",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     FolderProfileChipRow(
-                        items = state.allDcpOptions,
+                        items = state.dcpFolderItems,
                         selectedUri = state.activeDcpUri,
-                        noneLabel = if (state.defaultDcpProfile != null) "Default" else "Embedded",
-                        onSelectNone = if (state.defaultDcpProfile != null) onUseDefaultDcp else onClearDcp,
+                        noneLabel = "Embedded",
+                        onSelectNone = onClearDcp,
                         onSelectItem = onSelectDcpFromFolder,
                         testTagPrefix = "dcp_folder_chip",
                         accentSecondary = false,
                     )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.hint_dcp_set_folder),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("dcp_open_settings_button"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_open_settings),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
                 }
             }
         }

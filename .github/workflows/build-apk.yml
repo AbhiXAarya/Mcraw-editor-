@@ -143,7 +143,7 @@ jobs:
             ~/.cargo/git/db/
           key: ${{ runner.os }}-cargo-gyroflow-${{ hashFiles('app/src/main/cpp/third_party/gyroflow-ffi/Cargo.toml') }}
 
-      - name: Build libgyroflow_core.so (open-source Gyroflow)
+      - name: Build libgyroflow_core.so (Latest Gyroflow Engine)
         shell: bash
         run: |
           set -euo pipefail
@@ -160,22 +160,22 @@ jobs:
           fi
 
           (
-            git clone --depth 1 --branch v1.6.1 https://github.com/gyroflow/gyroflow.git "${GYROFLOW_DIR}" \
+            git clone --depth 1 --branch v1.7.1 https://github.com/gyroflow/gyroflow.git "${GYROFLOW_DIR}" \
               || git clone --depth 1 https://github.com/gyroflow/gyroflow.git "${GYROFLOW_DIR}"
           ) 2>&1 | tee -a build-gyroflow.log
 
-          echo "=== Building gyroflow-core C-ABI cdylib for arm64-v8a ===" | tee -a build-gyroflow.log
-          if (
+          echo "=== Building latest gyroflow-core C-ABI cdylib for arm64-v8a ===" | tee -a build-gyroflow.log
+          (
             cd "${GYROFLOW_FFI_DIR}" && \
             RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
               cargo ndk -t arm64-v8a --platform 24 \
               -o "${GITHUB_WORKSPACE}/app/src/main/jniLibs" \
               build --release
-          ) 2>&1 | tee -a build-gyroflow.log; then
-            ls -lh "${JNILIBS_DIR}/" | tee -a build-gyroflow.log
-          else
-            echo "WARNING: gyroflow-core build failed; inspect build-gyroflow.log. Continuing with fallback backend." | tee -a build-gyroflow.log
-          fi
+          ) 2>&1 | tee -a build-gyroflow.log
+
+          test -s "${JNILIBS_DIR}/libgyroflow_core.so"
+          ls -lh "${JNILIBS_DIR}/libgyroflow_core.so" | tee -a build-gyroflow.log
+          "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only "${JNILIBS_DIR}/libgyroflow_core.so" | grep "gf_engine_" | tee -a build-gyroflow.log
 
       - name: Build Debug APK with Gradle
         shell: bash

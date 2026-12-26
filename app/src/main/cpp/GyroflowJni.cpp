@@ -75,6 +75,8 @@ Java_com_example_nativebridge_GyroflowNativeEngine_nativeConfigure(
     jdouble readoutTimeMs,
     jdouble smoothness,
     jdouble maxZoomPercent,
+    jdouble lowPassHz,
+    jdouble horizonLockAmount,
     jint rowBands
 ) {
     auto* engine = fromHandle(handle);
@@ -89,6 +91,8 @@ Java_com_example_nativebridge_GyroflowNativeEngine_nativeConfigure(
         .readoutTimeMs = static_cast<double>(readoutTimeMs),
         .smoothness = static_cast<double>(smoothness),
         .maxZoomPercent = static_cast<double>(maxZoomPercent),
+        .lowPassHz = static_cast<double>(lowPassHz),
+        .horizonLockAmount = static_cast<double>(horizonLockAmount),
         .syncOffsetNs = 0,
         .rowBands = static_cast<int32_t>(rowBands),
     };
@@ -126,7 +130,8 @@ Java_com_example_nativebridge_GyroflowNativeEngine_nativeLoadImu(
     jfloatArray gyroXyzInterleaved,
     jlongArray accelTimestampsNs,
     jfloatArray accelXyzInterleaved,
-    jlong syncOffsetNs
+    jlong syncOffsetNs,
+    jstring imuOrientation
 ) {
     auto* engine = fromHandle(handle);
     if (engine == nullptr) {
@@ -157,9 +162,18 @@ Java_com_example_nativebridge_GyroflowNativeEngine_nativeLoadImu(
         return out;
     };
 
+    std::string orient = "XYZ";
+    if (imuOrientation != nullptr) {
+        const char* chars = env->GetStringUTFChars(imuOrientation, nullptr);
+        if (chars != nullptr) {
+            orient = chars;
+            env->ReleaseStringUTFChars(imuOrientation, chars);
+        }
+    }
+
     const auto gyro = readSamples(gyroTimestampsNs, gyroXyzInterleaved);
     const auto accel = readSamples(accelTimestampsNs, accelXyzInterleaved);
-    return static_cast<jint>(engine->loadImuSamples(gyro, accel, static_cast<int64_t>(syncOffsetNs)));
+    return static_cast<jint>(engine->loadImuSamples(gyro, accel, static_cast<int64_t>(syncOffsetNs), orient));
 }
 
 /**

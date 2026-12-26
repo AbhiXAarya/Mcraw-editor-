@@ -60,7 +60,9 @@ int32_t gf_engine_configure(
     int32_t frame_count,
     double readout_time_ms,
     double smoothness,
-    double max_zoom_percent
+    double max_zoom_percent,
+    double low_pass_hz,
+    double horizon_lock_amount
 );
 
 int32_t gf_engine_set_lens(
@@ -74,7 +76,8 @@ int32_t gf_engine_load_imu(
     size_t gyro_count,
     const GfMotionSample* accel_ptr,
     size_t accel_count,
-    int64_t sync_offset_ns
+    int64_t sync_offset_ns,
+    const char* imu_orientation
 );
 
 int32_t gf_engine_compute_frame_warp(

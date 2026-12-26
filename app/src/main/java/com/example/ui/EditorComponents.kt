@@ -332,41 +332,69 @@ fun GyroSectionCard(
     state: MainUiState,
     onStabilizationToggle: (Boolean) -> Unit,
     onSmoothness: (Float) -> Unit,
+    onMaxZoomChange: (Float) -> Unit,
+    onLowPassChange: (Float) -> Unit,
+    onHorizonLockToggle: (Boolean) -> Unit,
+    onHorizonLockAmountChange: (Float) -> Unit,
+    onSyncOffsetChange: (Float) -> Unit,
+    onImuOrientationChange: (String) -> Unit,
     onPickGcsv: () -> Unit,
     onClearGcsv: () -> Unit,
-    onPickLensJson: () -> Unit,
     onSelectLensFromFolder: (FolderAssetItem) -> Unit,
     onClearLensJson: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val gcsv = state.externalGcsv
     val profile = state.deviceProfile
+    val orientationPresets = listOf("XYZ", "xYz", "YXZ", "YxZ", "XZY", "ZXY", "zyx", "xyz")
+    val engineBadge = if (state.isGyroflowCoreActive) "GYROFLOW CORE" else "ENGINE MISSING"
+
     StudioCard(
         title = stringResource(R.string.section_gyro),
         icon = Icons.Outlined.Tune,
         trailing = {
             StatusPill(
                 label = when {
+                    !state.isGyroflowCoreActive -> engineBadge
                     !state.stabilizationEnabled -> "OFF"
-                    state.hasEmbeddedV6Gyro -> "v6 EMBEDDED"
-                    gcsv != null -> ".GCSV AUTO"
-                    state.isMissingEmbeddedGyro -> "GYRO NEEDED"
-                    else -> "OPTIONAL"
+                    state.isMissingEmbeddedGyro && gcsv == null -> "GYRO NEEDED"
+                    else -> engineBadge
                 },
                 dotColor = when {
+                    !state.isGyroflowCoreActive -> MaterialTheme.colorScheme.error
                     !state.stabilizationEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                    state.hasEmbeddedV6Gyro || gcsv != null -> MaterialTheme.colorScheme.secondary
-                    state.isMissingEmbeddedGyro -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    state.isMissingEmbeddedGyro && gcsv == null -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.secondary
                 },
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
             )
         },
     ) {
+        if (!state.isGyroflowCoreActive) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+            ) {
+                Text(
+                    text = stringResource(R.string.desc_gyroflow_core_missing),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
+
         ToggleSliderControl(
             title = stringResource(R.string.label_gyro_stabilization),
             subtitle = stringResource(R.string.desc_gyro_stabilization),
-            checked = state.stabilizationEnabled,
-            onCheckedChange = onStabilizationToggle,
+            checked = state.stabilizationEnabled && state.isGyroflowCoreActive,
+            onCheckedChange = { enabled ->
+                if (state.isGyroflowCoreActive || !enabled) {
+                    onStabilizationToggle(enabled)
+                }
+            },
             sliderValue = state.smoothness,
             onSliderChange = onSmoothness,
             sliderLabel = "SMOOTHNESS",
@@ -374,7 +402,202 @@ fun GyroSectionCard(
             sliderTestTag = "smoothness_slider",
         )
 
-        // Two nested external gyro options under Gyro: .gcsv file + lens profile (.json)
+        // Gyroflow Core Controls (Max Zoom, Low-Pass, Horizon Lock, Sync Offset, IMU Axes)
+        AnimatedVisibility(
+            visible = state.stabilizationEnabled && state.isGyroflowCoreActive,
+            enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+            exit = fadeOut() + shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Max Zoom Limit (100%..160%)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.label_gyro_max_zoom),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "${state.maxZoomPercent.roundToInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    Slider(
+                        value = state.maxZoomPercent,
+                        onValueChange = { onMaxZoomChange(it.roundToInt().toFloat()) },
+                        valueRange = 100f..160f,
+                        enabled = !state.isExporting,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gyro_max_zoom_slider"),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.secondary,
+                            activeTrackColor = MaterialTheme.colorScheme.secondary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ),
+                    )
+                }
+
+                // Low-Pass Filter (0 = off, else 5..120 Hz)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.label_gyro_lowpass),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = if (state.lowPassHz < 1f) "OFF" else "${state.lowPassHz.roundToInt()} Hz",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (state.lowPassHz < 1f) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                        )
+                    }
+                    Slider(
+                        value = state.lowPassHz,
+                        onValueChange = { raw ->
+                            val snapped = if (raw < 4f) 0f else raw.roundToInt().toFloat()
+                            onLowPassChange(snapped)
+                        },
+                        valueRange = 0f..120f,
+                        enabled = !state.isExporting,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gyro_lowpass_slider"),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ),
+                    )
+                }
+
+                // Horizon Lock toggle + amount slider
+                ToggleSliderControl(
+                    title = stringResource(R.string.label_gyro_horizon_lock),
+                    subtitle = stringResource(R.string.desc_gyro_horizon_lock),
+                    checked = state.horizonLockEnabled,
+                    onCheckedChange = onHorizonLockToggle,
+                    sliderValue = state.horizonLockAmount,
+                    onSliderChange = onHorizonLockAmountChange,
+                    sliderLabel = "LOCK AMOUNT",
+                    switchTestTag = "gyro_horizon_lock_switch",
+                    sliderTestTag = "gyro_horizon_lock_slider",
+                )
+
+                // Manual Gyro Sync Offset (-250ms .. +250ms)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.label_gyro_sync_offset),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%+.0f ms", state.syncOffsetMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (kotlin.math.abs(state.syncOffsetMs) < 0.5f) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                            if (kotlin.math.abs(state.syncOffsetMs) >= 0.5f) {
+                                TextButton(
+                                    onClick = { onSyncOffsetChange(0f) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("gyro_sync_reset_button"),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Reset", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                    Slider(
+                        value = state.syncOffsetMs,
+                        onValueChange = { onSyncOffsetChange(it.roundToInt().toFloat()) },
+                        valueRange = -250f..250f,
+                        enabled = !state.isExporting,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gyro_sync_offset_slider"),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ),
+                    )
+                }
+
+                // IMU Axis Orientation override chips
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.label_gyro_imu_orientation),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.desc_gyro_imu_orientation),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        orientationPresets.forEach { orient ->
+                            FilterChip(
+                                selected = state.imuOrientation == orient,
+                                onClick = { onImuOrientationChange(orient) },
+                                enabled = !state.isExporting,
+                                label = {
+                                    Text(
+                                        text = orient,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("imu_orient_chip_$orient"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // External .gcsv + Folder-based Lens Profile (.json) when embedded v6 gyro is missing
         AnimatedVisibility(
             visible = state.stabilizationEnabled && !state.hasEmbeddedV6Gyro,
             enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
@@ -478,7 +701,7 @@ fun GyroSectionCard(
                     }
                 }
 
-                // Sub-option 2: Lens Profile (.json)
+                // Sub-option 2: Lens Profile (.json) — folder-only selection
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -523,7 +746,7 @@ fun GyroSectionCard(
                                             it.horizontalFovDeg,
                                             it.frameReadoutTimeMs,
                                         )
-                                    } ?: "Optional · default 68.0° / 12.0ms",
+                                    } ?: "Default (68.0° · 12.0ms)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (profile != null) {
                                         MaterialTheme.colorScheme.secondary
@@ -540,46 +763,29 @@ fun GyroSectionCard(
                                     strokeWidth = 2.dp,
                                     color = MaterialTheme.colorScheme.secondary,
                                 )
-                            } else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (profile != null) {
-                                        IconButton(
-                                            onClick = onClearLensJson,
-                                            modifier = Modifier.testTag("clear_device_json_button"),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Close,
-                                                contentDescription = stringResource(R.string.cd_clear_device_json),
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                    }
-                                    OutlinedButton(
-                                        onClick = onPickLensJson,
-                                        enabled = !state.isExporting,
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("select_device_json_button"),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) {
-                                        Text(
-                                            text = if (profile != null) "Browse" else "Add .json",
-                                            style = MaterialTheme.typography.labelMedium,
-                                        )
-                                    }
+                            } else if (profile != null) {
+                                IconButton(
+                                    onClick = onClearLensJson,
+                                    modifier = Modifier.testTag("clear_device_json_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = stringResource(R.string.cd_clear_device_json),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
                             }
                         }
-                        if (state.allLensOptions.isNotEmpty()) {
+
+                        if (state.lensFolderItems.isNotEmpty()) {
                             Text(
-                                text = "Available lens profiles (${state.allLensOptions.size})",
+                                text = "From ${state.lensFolderName ?: "Lens folder"} (${state.lensFolderItems.size})",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             FolderProfileChipRow(
-                                items = state.allLensOptions,
+                                items = state.lensFolderItems,
                                 selectedUri = state.activeLensJsonUri,
                                 noneLabel = "Default",
                                 onSelectNone = onClearLensJson,
@@ -587,6 +793,30 @@ fun GyroSectionCard(
                                 testTagPrefix = "lens_folder_chip",
                                 accentSecondary = true,
                             )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.hint_lens_set_folder),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = onOpenSettings,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("gyro_open_settings_button"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.action_open_settings),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -937,62 +1167,120 @@ fun ExportBitrateCard(
 }
 
 @Composable
-private fun ImportedProfileList(
-    items: List<FolderAssetItem>,
-    emptyHint: String,
+private fun SettingsFolderCard(
+    title: String,
+    description: String,
+    valueText: String,
+    isConfigured: Boolean,
     accentSecondary: Boolean,
+    chooseLabel: String,
+    changeLabel: String,
     enabled: Boolean,
-    onRemove: (FolderAssetItem) -> Unit,
-    testTagPrefix: String,
+    usePrimaryButton: Boolean = false,
+    onChoose: () -> Unit,
+    onClear: () -> Unit,
+    chooseTestTag: String,
+    clearTestTag: String,
 ) {
-    if (items.isEmpty()) {
-        Text(
-            text = emptyHint,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        return
+    val activeAccent = if (accentSecondary) {
+        MaterialTheme.colorScheme.secondary
+    } else {
+        MaterialTheme.colorScheme.primary
     }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items.forEachIndexed { idx, item ->
-            Surface(
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(
+            1.dp,
+            if (isConfigured) activeAccent.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (isConfigured) activeAccent else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (accentSecondary) {
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
-                    } else {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                    },
-                ),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = item.displayName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(
-                        onClick = { onRemove(item) },
+                if (usePrimaryButton) {
+                    Button(
+                        onClick = onChoose,
                         enabled = enabled,
-                        modifier = Modifier.testTag("${testTagPrefix}_remove_$idx"),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag(chooseTestTag),
+                        shape = RoundedCornerShape(10.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.Close,
-                            contentDescription = stringResource(R.string.cd_remove_imported_profile),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                            imageVector = Icons.Outlined.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isConfigured) changeLabel else chooseLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onChoose,
+                        enabled = enabled,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag(chooseTestTag),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isConfigured) changeLabel else chooseLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (isConfigured) {
+                    OutlinedButton(
+                        onClick = onClear,
+                        enabled = enabled,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag(clearTestTag),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_remove),
+                            style = MaterialTheme.typography.labelMedium,
                         )
                     }
                 }
@@ -1008,16 +1296,10 @@ fun SettingsBottomSheet(
     onDismiss: () -> Unit,
     onPickLibraryFolder: () -> Unit,
     onClearLibraryFolder: () -> Unit,
-    onPickDefaultDcp: () -> Unit,
-    onClearDefaultDcp: () -> Unit,
-    onImportMultipleDcp: () -> Unit,
-    onRemoveImportedDcp: (FolderAssetItem) -> Unit,
+    onPickExportFolder: () -> Unit,
+    onClearExportFolder: () -> Unit,
     onPickDcpFolder: () -> Unit,
     onClearDcpFolder: () -> Unit,
-    onPickDeviceJson: () -> Unit,
-    onClearDeviceJson: () -> Unit,
-    onImportMultipleLens: () -> Unit,
-    onRemoveImportedLens: (FolderAssetItem) -> Unit,
     onPickLensFolder: () -> Unit,
     onClearLensFolder: () -> Unit,
 ) {
@@ -1078,543 +1360,76 @@ fun SettingsBottomSheet(
                 )
             }
 
-            // 1. Clip Library Folder
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(
-                    1.dp,
-                    if (state.libraryFolderUri != null) {
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.label_library_folder),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.desc_library_folder),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = state.libraryFolderName?.let {
-                            "$it (${state.libraryClips.size} .mcraw clips)"
-                        } ?: stringResource(R.string.hint_library_folder_none),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = if (state.libraryFolderUri != null) {
-                            MaterialTheme.colorScheme.secondary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(
-                            onClick = onPickLibraryFolder,
-                            enabled = !state.isExporting,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_pick_folder_button"),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(
-                                    if (state.libraryFolderUri != null) {
-                                        R.string.action_change_folder
-                                    } else {
-                                        R.string.action_import_folder
-                                    },
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (state.libraryFolderUri != null) {
-                            OutlinedButton(
-                                onClick = onClearLibraryFolder,
-                                enabled = !state.isExporting,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_clear_folder_button"),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.action_remove),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            // 1. Clip Library Folder (.mcraw)
+            SettingsFolderCard(
+                title = stringResource(R.string.label_library_folder),
+                description = stringResource(R.string.desc_library_folder),
+                valueText = state.libraryFolderName?.let {
+                    "$it (${state.libraryClips.size} .mcraw clips)"
+                } ?: stringResource(R.string.hint_library_folder_none),
+                isConfigured = state.libraryFolderUri != null,
+                accentSecondary = true,
+                chooseLabel = stringResource(R.string.action_import_folder),
+                changeLabel = stringResource(R.string.action_change_folder),
+                enabled = !state.isExporting,
+                usePrimaryButton = true,
+                onChoose = onPickLibraryFolder,
+                onClear = onClearLibraryFolder,
+                chooseTestTag = "settings_pick_folder_button",
+                clearTestTag = "settings_clear_folder_button",
+            )
 
-            // 2. Default Camera Profile (.dcp)
-            val defaultDcp = state.defaultDcpProfile
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(
-                    1.dp,
-                    if (defaultDcp != null) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.label_default_dcp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.desc_default_dcp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (defaultDcp != null) {
-                        val detail = buildString {
-                            if (defaultDcp.hasMatrices) append("Matrices")
-                            if (defaultDcp.hasMatrices && defaultDcp.hasHsvTable) append(" + ")
-                            if (defaultDcp.hasHsvTable) append("3D HSV Look")
-                        }.ifEmpty { "Loaded" }
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = defaultDcp.profileName,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = detail,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = stringResource(R.string.hint_default_dcp_none),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedButton(
-                            onClick = onPickDefaultDcp,
-                            enabled = !state.isLoadingDefaultDcp && !state.isExporting,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_pick_default_dcp_button"),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            if (state.isLoadingDefaultDcp) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.FolderOpen,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(
-                                    if (defaultDcp != null) {
-                                        R.string.action_change_default_dcp
-                                    } else {
-                                        R.string.action_select_default_dcp
-                                    },
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (defaultDcp != null) {
-                            OutlinedButton(
-                                onClick = onClearDefaultDcp,
-                                enabled = !state.isLoadingDefaultDcp && !state.isExporting,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_clear_default_dcp_button"),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.action_remove),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                    }
+            // 2. Export Output Folder (.mp4 destination)
+            SettingsFolderCard(
+                title = stringResource(R.string.label_export_folder),
+                description = stringResource(R.string.desc_export_folder),
+                valueText = state.exportFolderName ?: stringResource(R.string.hint_export_folder_none),
+                isConfigured = state.exportFolderUri != null,
+                accentSecondary = false,
+                chooseLabel = stringResource(R.string.action_select_export_folder),
+                changeLabel = stringResource(R.string.action_change_folder),
+                enabled = !state.isExporting,
+                onChoose = onPickExportFolder,
+                onClear = onClearExportFolder,
+                chooseTestTag = "settings_pick_export_folder_button",
+                clearTestTag = "settings_clear_export_folder_button",
+            )
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            // 3. DCP Profiles Folder (.dcp files selectable in Editor)
+            SettingsFolderCard(
+                title = stringResource(R.string.label_dcp_folder),
+                description = stringResource(R.string.desc_dcp_folder),
+                valueText = state.dcpFolderName?.let {
+                    "$it (${state.dcpFolderItems.size} .dcp files)"
+                } ?: stringResource(R.string.hint_dcp_folder_none),
+                isConfigured = state.dcpFolderUri != null,
+                accentSecondary = false,
+                chooseLabel = stringResource(R.string.action_select_dcp_folder),
+                changeLabel = stringResource(R.string.action_change_folder),
+                enabled = !state.isExporting,
+                onChoose = onPickDcpFolder,
+                onClear = onClearDcpFolder,
+                chooseTestTag = "settings_pick_dcp_folder_button",
+                clearTestTag = "settings_clear_dcp_folder_button",
+            )
 
-                    // Multi-file Imported .dcp Profiles
-                    Text(
-                        text = stringResource(R.string.label_imported_dcp_files),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.desc_imported_dcp_files),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    ImportedProfileList(
-                        items = state.importedDcpItems,
-                        emptyHint = stringResource(R.string.hint_imported_dcp_none),
-                        accentSecondary = false,
-                        enabled = !state.isExporting,
-                        onRemove = onRemoveImportedDcp,
-                        testTagPrefix = "imported_dcp",
-                    )
-                    OutlinedButton(
-                        onClick = onImportMultipleDcp,
-                        enabled = !state.isImportingDcpFiles && !state.isExporting,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_import_multi_dcp_button"),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        if (state.isImportingDcpFiles) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(R.string.action_import_dcp_files),
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    // DCP Profiles Folder (multiple .dcp files selectable in editor)
-                    Text(
-                        text = stringResource(R.string.label_dcp_folder),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.desc_dcp_folder),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = state.dcpFolderName?.let {
-                            "$it (${state.dcpFolderItems.size} .dcp files)"
-                        } ?: stringResource(R.string.hint_dcp_folder_none),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = if (state.dcpFolderUri != null) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedButton(
-                            onClick = onPickDcpFolder,
-                            enabled = !state.isExporting,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_pick_dcp_folder_button"),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(
-                                    if (state.dcpFolderUri != null) {
-                                        R.string.action_change_folder
-                                    } else {
-                                        R.string.action_select_dcp_folder
-                                    },
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (state.dcpFolderUri != null) {
-                            OutlinedButton(
-                                onClick = onClearDcpFolder,
-                                enabled = !state.isExporting,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_clear_dcp_folder_button"),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.action_remove),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Saved Lens Profile (.json) & Lens Profiles Folder
-            val deviceProfile = state.deviceProfile
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(
-                    1.dp,
-                    if (state.lensFolderUri != null) {
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    },
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.label_default_device_json),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = deviceProfile?.let {
-                            String.format(
-                                Locale.US,
-                                "%s (%.1f° · %.1fms)",
-                                it.deviceName,
-                                it.horizontalFovDeg,
-                                it.frameReadoutTimeMs,
-                            )
-                        } ?: "Smartphone default (68.0° · 12.0ms)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedButton(
-                            onClick = onPickDeviceJson,
-                            enabled = !state.isLoadingDeviceProfile && !state.isExporting,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_pick_device_json_button"),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Text(
-                                text = if (deviceProfile != null) "Change .json" else "Select .json",
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                        if (deviceProfile != null) {
-                            OutlinedButton(
-                                onClick = onClearDeviceJson,
-                                enabled = !state.isLoadingDeviceProfile && !state.isExporting,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_clear_device_json_button"),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.action_remove),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    // Multi-file Imported Lens .json Profiles
-                    Text(
-                        text = stringResource(R.string.label_imported_lens_files),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.desc_imported_lens_files),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    ImportedProfileList(
-                        items = state.importedLensItems,
-                        emptyHint = stringResource(R.string.hint_imported_lens_none),
-                        accentSecondary = true,
-                        enabled = !state.isExporting,
-                        onRemove = onRemoveImportedLens,
-                        testTagPrefix = "imported_lens",
-                    )
-                    OutlinedButton(
-                        onClick = onImportMultipleLens,
-                        enabled = !state.isImportingLensFiles && !state.isExporting,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_import_multi_lens_button"),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        if (state.isImportingLensFiles) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.secondary,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(R.string.action_import_lens_files),
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    // Lens Profiles Folder (multiple .json files selectable in editor)
-                    Text(
-                        text = stringResource(R.string.label_lens_folder),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(R.string.desc_lens_folder),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = state.lensFolderName?.let {
-                            "$it (${state.lensFolderItems.size} .json files)"
-                        } ?: stringResource(R.string.hint_lens_folder_none),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = if (state.lensFolderUri != null) {
-                            MaterialTheme.colorScheme.secondary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedButton(
-                            onClick = onPickLensFolder,
-                            enabled = !state.isExporting,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_pick_lens_folder_button"),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(
-                                    if (state.lensFolderUri != null) {
-                                        R.string.action_change_folder
-                                    } else {
-                                        R.string.action_select_lens_folder
-                                    },
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (state.lensFolderUri != null) {
-                            OutlinedButton(
-                                onClick = onClearLensFolder,
-                                enabled = !state.isExporting,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("settings_clear_lens_folder_button"),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.action_remove),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            // 4. Lens Profiles Folder (.json files selectable in Editor)
+            SettingsFolderCard(
+                title = stringResource(R.string.label_lens_folder),
+                description = stringResource(R.string.desc_lens_folder),
+                valueText = state.lensFolderName?.let {
+                    "$it (${state.lensFolderItems.size} .json files)"
+                } ?: stringResource(R.string.hint_lens_folder_none),
+                isConfigured = state.lensFolderUri != null,
+                accentSecondary = true,
+                chooseLabel = stringResource(R.string.action_select_lens_folder),
+                changeLabel = stringResource(R.string.action_change_folder),
+                enabled = !state.isExporting,
+                onChoose = onPickLensFolder,
+                onClear = onClearLensFolder,
+                chooseTestTag = "settings_pick_lens_folder_button",
+                clearTestTag = "settings_clear_lens_folder_button",
+            )
         }
     }
 }

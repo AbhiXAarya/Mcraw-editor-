@@ -7,7 +7,8 @@ enum class GyroflowStatus(val code: Int) {
     INVALID_HANDLE(-1),
     INVALID_ARG(-2),
     NO_IMU_DATA(-3),
-    COMPUTE_FAILED(-4);
+    COMPUTE_FAILED(-4),
+    ENGINE_UNAVAILABLE(-5);
 
     companion object {
         fun fromCode(code: Int): GyroflowStatus =
@@ -44,8 +45,8 @@ data class FrameWarpData(
 )
 
 /**
- * Kotlin wrapper around native GyroflowBridge (Rust gyroflow_core C-ABI when linked,
- * or C++20 SO(3) quaternion SLERP + rolling-shutter homography solver).
+ * Kotlin wrapper strictly backed by the upstream open-source Gyroflow Core
+ * engine (libgyroflow_core.so). No custom stabilization fallback engine is used.
  */
 class GyroflowNativeEngine : Closeable {
 
@@ -66,7 +67,9 @@ class GyroflowNativeEngine : Closeable {
         frameCount: Int,
         readoutTimeMs: Double = 15.0,
         smoothness: Double = 0.5,
-        maxZoomPercent: Double = 120.0,
+        maxZoomPercent: Double = 125.0,
+        lowPassHz: Double = 0.0,
+        horizonLockAmount: Double = 0.0,
         rowBands: Int = DEFAULT_ROW_BANDS,
     ) {
         checkOpen()
@@ -81,6 +84,8 @@ class GyroflowNativeEngine : Closeable {
                 readoutTimeMs,
                 smoothness,
                 maxZoomPercent,
+                lowPassHz.coerceIn(0.0, 500.0),
+                horizonLockAmount.coerceIn(0.0, 1.0),
                 configuredRowBands,
             )
         )
@@ -115,6 +120,7 @@ class GyroflowNativeEngine : Closeable {
         gyroSamples: List<MotionSample>,
         accelSamples: List<MotionSample> = emptyList(),
         syncOffsetNs: Long = 0L,
+        imuOrientation: String = "XYZ",
     ) {
         checkOpen()
         val gyroTs = LongArray(gyroSamples.size) { gyroSamples[it].timestampNs }
@@ -135,8 +141,9 @@ class GyroflowNativeEngine : Closeable {
             accelXyz[base + 2] = s.z
         }
 
+        val safeOrient = if (imuOrientation.length == 3) imuOrientation else "XYZ"
         val status = GyroflowStatus.fromCode(
-            nativeLoadImu(nativeHandle, gyroTs, gyroXyz, accelTs, accelXyz, syncOffsetNs)
+            nativeLoadImu(nativeHandle, gyroTs, gyroXyz, accelTs, accelXyz, syncOffsetNs, safeOrient)
         )
         if (status != GyroflowStatus.OK) {
             throw GyroflowException(status, nativeGetLastError(nativeHandle))
@@ -217,6 +224,8 @@ class GyroflowNativeEngine : Closeable {
         readoutTimeMs: Double,
         smoothness: Double,
         maxZoomPercent: Double,
+        lowPassHz: Double,
+        horizonLockAmount: Double,
         rowBands: Int,
     ): Int
     private external fun nativeSetLens(
@@ -237,6 +246,7 @@ class GyroflowNativeEngine : Closeable {
         accelTimestampsNs: LongArray,
         accelXyzInterleaved: FloatArray,
         syncOffsetNs: Long,
+        imuOrientation: String,
     ): Int
     private external fun nativeComputeFrameWarp(
         handle: Long,
