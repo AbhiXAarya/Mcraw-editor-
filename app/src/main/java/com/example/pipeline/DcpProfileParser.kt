@@ -97,7 +97,10 @@ object DcpProfileParser {
         val displayName = queryDisplayName(contentResolver, uri) ?: "profile.dcp"
         val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalArgumentException("Unable to read .dcp file: $displayName")
+        return parseBytes(bytes, displayName)
+    }
 
+    fun parseBytes(bytes: ByteArray, displayName: String = "profile.dcp"): DcpProfile {
         require(bytes.size >= 8) { "$displayName is too small to be a valid DCP/TIFF file" }
 
         val byteOrder = when {
@@ -336,7 +339,7 @@ object DcpProfileParser {
         }
     }
 
-    private fun queryDisplayName(contentResolver: ContentResolver, uri: Uri): String? =
+    fun queryDisplayName(contentResolver: ContentResolver, uri: Uri): String? =
         runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { cursor ->
@@ -344,3 +347,54 @@ object DcpProfileParser {
                 }
         }.getOrNull()
 }
+
+/**
+ * Persists a default `.dcp` camera profile in app-private storage so every imported
+ * `.mcraw` clip automatically uses it without re-selecting from SAF or needing broad
+ * storage permissions.
+ */
+object DefaultDcpStore {
+
+    private const val PREFS_NAME = "rawcine_default_dcp"
+    private const val KEY_DISPLAY_NAME = "default_dcp_display_name"
+    private const val FILE_NAME = "default_profile.dcp"
+
+    fun saveDefault(context: android.content.Context, contentResolver: ContentResolver, uri: Uri): DcpProfile {
+        val displayName = DcpProfileParser.queryDisplayName(contentResolver, uri) ?: "default.dcp"
+        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalArgumentException("Unable to read .dcp file: $displayName")
+        // Validate before overwriting the existing saved default
+        val parsed = DcpProfileParser.parseBytes(bytes, displayName)
+        val outFile = java.io.File(context.filesDir, FILE_NAME)
+        outFile.writeBytes(bytes)
+        context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DISPLAY_NAME, displayName)
+            .apply()
+        return parsed
+    }
+
+    fun loadDefault(context: android.content.Context): DcpProfile? {
+        val file = java.io.File(context.filesDir, FILE_NAME)
+        if (!file.exists() || file.length() < 8L) return null
+        val displayName = context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_DISPLAY_NAME, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: "default.dcp"
+        return runCatching {
+            DcpProfileParser.parseBytes(file.readBytes(), displayName)
+        }.getOrNull()
+    }
+
+    fun clearDefault(context: android.content.Context) {
+        runCatching {
+            val file = java.io.File(context.filesDir, FILE_NAME)
+            if (file.exists()) file.delete()
+        }
+        context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_DISPLAY_NAME)
+            .apply()
+    }
+}
+

@@ -19,6 +19,7 @@ import com.example.pipeline.CubeLut3D
 import com.example.pipeline.CubeLutParser
 import com.example.pipeline.DcpProfile
 import com.example.pipeline.DcpProfileParser
+import com.example.pipeline.DefaultDcpStore
 import com.example.pipeline.DeviceProfile
 import com.example.pipeline.DeviceProfileStore
 import com.example.pipeline.GcsvGyroData
@@ -56,7 +57,10 @@ data class MainUiState(
     val stabilizationEnabled: Boolean = true,
     val smoothness: Float = 0.55f,
     val dcpProfile: DcpProfile? = null,
+    val defaultDcpProfile: DcpProfile? = null,
     val isLoadingDcp: Boolean = false,
+    val isLoadingDefaultDcp: Boolean = false,
+    val isSettingsOpen: Boolean = false,
     val cubeLut: CubeLut3D? = null,
     val isLoadingLut: Boolean = false,
     val lutIntensity: Float = 1.0f,
@@ -72,6 +76,14 @@ data class MainUiState(
     val isDecoderLinked: Boolean = false,
     val gyroBackendName: String = "native_so3",
 ) {
+    /** True when the active DCP profile matches the saved default profile from Settings. */
+    val isUsingDefaultDcp: Boolean
+        get() = dcpProfile != null && defaultDcpProfile != null && dcpProfile === defaultDcpProfile
+
+    /** True when a loaded clip contains embedded MotionCam v6 gyro metadata. */
+    val hasEmbeddedV6Gyro: Boolean
+        get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount > 0
+
     /** True only when a clip has loaded and contains no embedded MotionCam v6 gyro samples. */
     val isMissingEmbeddedGyro: Boolean
         get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount <= 0
@@ -107,6 +119,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (savedProfile != null) {
             _uiState.update { it.copy(deviceProfile = savedProfile) }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedDcp = DefaultDcpStore.loadDefault(application)
+            if (savedDcp != null) {
+                _uiState.update { current ->
+                    current.copy(
+                        defaultDcpProfile = savedDcp,
+                        dcpProfile = current.dcpProfile ?: savedDcp,
+                    )
+                }
+            }
+        }
     }
 
     private fun probeSystemCapabilities() {
@@ -137,6 +160,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null),
                 isInspectingClip = true,
+                dcpProfile = it.defaultDcpProfile,
                 externalGcsv = null,
                 errorMessage = null,
                 lastSummary = null,
@@ -242,6 +266,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearDcp() {
         _uiState.update { it.copy(dcpProfile = null) }
+    }
+
+    fun applyDefaultDcp() {
+        _uiState.update { it.copy(dcpProfile = it.defaultDcpProfile) }
+    }
+
+    fun openSettings() {
+        _uiState.update { it.copy(isSettingsOpen = true) }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(isSettingsOpen = false) }
+    }
+
+    fun onDefaultDcpSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingDefaultDcp = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    DefaultDcpStore.saveDefault(context, context.contentResolver, uri)
+                }
+            }
+            result.onSuccess { profile ->
+                _uiState.update {
+                    it.copy(
+                        defaultDcpProfile = profile,
+                        dcpProfile = profile,
+                        isLoadingDefaultDcp = false,
+                        errorMessage = null,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingDefaultDcp = false,
+                        errorMessage = err.message ?: "Failed to save default .dcp profile",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDefaultDcp() {
+        DefaultDcpStore.clearDefault(getApplication())
+        _uiState.update { current ->
+            current.copy(
+                defaultDcpProfile = null,
+                dcpProfile = if (current.dcpProfile === current.defaultDcpProfile) null else current.dcpProfile,
+            )
+        }
     }
 
     fun onCubeLutSelected(uri: Uri) {

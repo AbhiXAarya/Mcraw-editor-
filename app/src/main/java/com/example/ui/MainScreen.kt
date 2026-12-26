@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Gradient
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.rounded.Bolt
@@ -47,17 +48,22 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -114,6 +120,14 @@ fun MainScreen(
         }
     }
 
+    val pickDefaultDcpLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onDefaultDcpSelected(uri)
+        }
+    }
+
     val pickCubeLutLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -148,6 +162,12 @@ fun MainScreen(
                 onExportClick = {
                     createMp4Launcher.launch(viewModel.suggestedOutputFilename())
                 },
+                onPickMcrawClick = {
+                    pickMcrawLauncher.launch(arrayOf("*/*"))
+                },
+                onPickGcsvClick = {
+                    pickGcsvLauncher.launch(arrayOf("*/*"))
+                },
                 onCancelClick = viewModel::cancelExport,
             )
         },
@@ -166,7 +186,10 @@ fun MainScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                HeroHeaderCard(state = state)
+                HeroHeaderCard(
+                    state = state,
+                    onOpenSettings = viewModel::openSettings,
+                )
 
                 ClipSourceCard(
                     state = state,
@@ -175,9 +198,10 @@ fun MainScreen(
                     },
                 )
 
-                // Fallback UI: shown ONLY when loaded clip lacks embedded MotionCam v6 gyro data
+                // Shown whenever embedded MotionCam v6 gyro is absent (before picking a clip or when v6 gyro is missing).
+                // Automatically hidden when a clip with embedded v6 gyro is loaded so the v6 workflow stays untouched.
                 AnimatedVisibility(
-                    visible = state.isMissingEmbeddedGyro,
+                    visible = !state.hasEmbeddedV6Gyro,
                     enter = fadeIn(),
                     exit = fadeOut(),
                 ) {
@@ -230,6 +254,7 @@ fun MainScreen(
                     state = state,
                     onPickDcp = { pickDcpLauncher.launch(arrayOf("*/*")) },
                     onClearDcp = viewModel::clearDcp,
+                    onUseDefaultDcp = viewModel::applyDefaultDcp,
                     onPickCubeLut = { pickCubeLutLauncher.launch(arrayOf("*/*")) },
                     onClearCubeLut = viewModel::clearCubeLut,
                     onLutIntensityChange = viewModel::setLutIntensity,
@@ -249,10 +274,24 @@ fun MainScreen(
             }
         }
     }
+
+    if (state.isSettingsOpen) {
+        SettingsBottomSheet(
+            state = state,
+            onDismiss = viewModel::closeSettings,
+            onPickDefaultDcp = { pickDefaultDcpLauncher.launch(arrayOf("*/*")) },
+            onClearDefaultDcp = viewModel::clearDefaultDcp,
+            onPickDeviceJson = { pickDeviceJsonLauncher.launch(arrayOf("*/*")) },
+            onClearDeviceJson = viewModel::clearDeviceProfile,
+        )
+    }
 }
 
 @Composable
-private fun HeroHeaderCard(state: MainUiState) {
+private fun HeroHeaderCard(
+    state: MainUiState,
+    onOpenSettings: () -> Unit,
+) {
     val previewPainter = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_cinema_hero_1798249905514)
     } else {
@@ -292,28 +331,49 @@ private fun HeroHeaderCard(state: MainUiState) {
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val is10Bit = state.encoderCapability?.supportsMain10 == true
-                StatusPill(
-                    label = if (is10Bit) "HEVC MAIN10" else "HEVC READY",
-                    dotColor = if (is10Bit) {
-                        MaterialTheme.colorScheme.secondary
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                    containerColor = Color.Black.copy(alpha = 0.62f),
-                )
-                StatusPill(
-                    label = if (state.gyroBackendName == "gyroflow_core") {
-                        "GYROFLOW"
-                    } else {
-                        "SO(3) GYRO"
-                    },
-                    dotColor = MaterialTheme.colorScheme.primary,
-                    containerColor = Color.Black.copy(alpha = 0.62f),
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val is10Bit = state.encoderCapability?.supportsMain10 == true
+                    StatusPill(
+                        label = if (is10Bit) "HEVC MAIN10" else "HEVC READY",
+                        dotColor = if (is10Bit) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        containerColor = Color.Black.copy(alpha = 0.62f),
+                    )
+                    StatusPill(
+                        label = if (state.gyroBackendName == "gyroflow_core") {
+                            "GYROFLOW"
+                        } else {
+                            "SO(3) GYRO"
+                        },
+                        dotColor = MaterialTheme.colorScheme.primary,
+                        containerColor = Color.Black.copy(alpha = 0.62f),
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.62f),
+                        contentColor = MaterialTheme.colorScheme.onBackground,
+                    ),
+                    modifier = Modifier.testTag("open_settings_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = stringResource(R.string.cd_open_settings),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -451,7 +511,7 @@ private fun ClipSourceCard(
                     )
                     SpecMetricChip(
                         label = "Gyro",
-                        value = if (info.gyroSampleCount > 0) "${info.gyroSampleCount}" else "None",
+                        value = if (info.gyroSampleCount > 0) "v6: ${info.gyroSampleCount}" else "No v6",
                         modifier = Modifier.weight(0.8f),
                     )
                 }
@@ -474,18 +534,26 @@ private fun ExternalGyroFallbackCard(
         icon = Icons.Outlined.Tune,
         trailing = {
             StatusPill(
-                label = if (gcsv != null) "AUTO SYNC" else "GYRO NEEDED",
-                dotColor = if (gcsv != null) {
-                    MaterialTheme.colorScheme.secondary
-                } else {
-                    MaterialTheme.colorScheme.primary
+                label = when {
+                    gcsv != null -> "AUTO SYNC"
+                    state.isMissingEmbeddedGyro -> "GYRO NEEDED"
+                    else -> "OPTIONAL"
+                },
+                dotColor = when {
+                    gcsv != null -> MaterialTheme.colorScheme.secondary
+                    state.isMissingEmbeddedGyro -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
             )
         },
     ) {
         Text(
-            text = stringResource(R.string.desc_external_gyro_missing),
+            text = if (state.isMissingEmbeddedGyro) {
+                stringResource(R.string.desc_external_gyro_missing)
+            } else {
+                stringResource(R.string.desc_external_gyro_ready)
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -680,6 +748,7 @@ private fun ProfilesAndLutsCard(
     state: MainUiState,
     onPickDcp: () -> Unit,
     onClearDcp: () -> Unit,
+    onUseDefaultDcp: () -> Unit,
     onPickCubeLut: () -> Unit,
     onClearCubeLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
@@ -735,7 +804,7 @@ private fun ProfilesAndLutsCard(
                             if (dcp.hasHsvTable) append("3D HSV Look")
                         }.ifEmpty { "Loaded" }
                         Text(
-                            text = detail,
+                            text = if (state.isUsingDefaultDcp) "Default · $detail" else detail,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -771,21 +840,40 @@ private fun ProfilesAndLutsCard(
                         }
                     }
                 } else {
-                    OutlinedButton(
-                        onClick = onPickDcp,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("import_dcp_button"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        shape = RoundedCornerShape(10.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Tune,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_load_dcp), style = MaterialTheme.typography.labelMedium)
+                        if (state.defaultDcpProfile != null) {
+                            TextButton(
+                                onClick = onUseDefaultDcp,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("use_default_dcp_button"),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_use_default_dcp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onPickDcp,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("import_dcp_button"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.action_load_dcp), style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
@@ -1153,31 +1241,66 @@ private fun ErrorBanner(
 private fun ExportActionBar(
     state: MainUiState,
     onExportClick: () -> Unit,
+    onPickMcrawClick: () -> Unit,
+    onPickGcsvClick: () -> Unit,
     onCancelClick: () -> Unit,
 ) {
+    val needsGcsv = state.isMissingEmbeddedGyro && state.stabilizationEnabled && state.externalGcsv == null
+    val needsClip = state.selectedClip == null && !state.isInspectingClip
+    val buttonEnabled = state.canExport || needsClip || needsGcsv
+
+    val gyroStatus = when {
+        !state.stabilizationEnabled -> "Gyro Off"
+        state.hasEmbeddedV6Gyro -> "Embedded v6"
+        state.externalGcsv != null -> ".gcsv Auto"
+        else -> "No Gyro"
+    }
+
     Surface(
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        tonalElevation = 4.dp,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        tonalElevation = 6.dp,
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 600.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} · 10-bit HEVC",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = gyroStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.hasEmbeddedV6Gyro || state.externalGcsv != null) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
+                }
+
                 if (state.isExporting) {
                     Button(
                         onClick = onCancelClick,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 54.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("cancel_export_button"),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -1198,16 +1321,30 @@ private fun ExportActionBar(
                     }
                 } else {
                     Button(
-                        onClick = onExportClick,
-                        enabled = state.canExport,
+                        onClick = {
+                            when {
+                                state.canExport -> onExportClick()
+                                needsGcsv -> onPickGcsvClick()
+                                needsClip -> onPickMcrawClick()
+                            }
+                        },
+                        enabled = buttonEnabled,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 54.dp)
+                            .heightIn(min = 52.dp)
                             .testTag("export_hevc_button"),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            containerColor = if (state.canExport) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            contentColor = if (state.canExport) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
                             disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         ),
@@ -1225,8 +1362,10 @@ private fun ExportActionBar(
                         val label = when {
                             state.canExport ->
                                 "Export ${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} 10-bit"
-                            state.isMissingEmbeddedGyro && state.stabilizationEnabled && state.externalGcsv == null ->
+                            needsGcsv ->
                                 stringResource(R.string.action_export_needs_gcsv)
+                            needsClip ->
+                                stringResource(R.string.action_import_to_export)
                             else ->
                                 stringResource(R.string.action_export_disabled)
                         }
@@ -1236,6 +1375,265 @@ private fun ExportActionBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsBottomSheet(
+    state: MainUiState,
+    onDismiss: () -> Unit,
+    onPickDefaultDcp: () -> Unit,
+    onClearDefaultDcp: () -> Unit,
+    onPickDeviceJson: () -> Unit,
+    onClearDeviceJson: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.testTag("settings_bottom_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.title_settings),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("close_settings_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = stringResource(R.string.cd_dismiss_error),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (state.errorMessage != null) {
+                Text(
+                    text = state.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            // Default DCP Profile Section
+            val defaultDcp = state.defaultDcpProfile
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                border = BorderStroke(
+                    1.dp,
+                    if (defaultDcp != null) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    },
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.label_default_dcp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.desc_default_dcp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    if (defaultDcp != null) {
+                        val detail = buildString {
+                            if (defaultDcp.hasMatrices) append("Matrices")
+                            if (defaultDcp.hasMatrices && defaultDcp.hasHsvTable) append(" + ")
+                            if (defaultDcp.hasHsvTable) append("3D HSV Look")
+                        }.ifEmpty { "Loaded" }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = defaultDcp.profileName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = stringResource(R.string.hint_default_dcp_none),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = onPickDefaultDcp,
+                            enabled = !state.isLoadingDefaultDcp && !state.isExporting,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_pick_default_dcp_button"),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            if (state.isLoadingDefaultDcp) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(
+                                    if (defaultDcp != null) {
+                                        R.string.action_change_default_dcp
+                                    } else {
+                                        R.string.action_select_default_dcp
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (defaultDcp != null) {
+                            OutlinedButton(
+                                onClick = onClearDefaultDcp,
+                                enabled = !state.isLoadingDefaultDcp && !state.isExporting,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_clear_default_dcp_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_remove),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Saved Device Profile (.json) convenience row
+            val deviceProfile = state.deviceProfile
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.label_default_device_json),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = deviceProfile?.let {
+                            String.format(
+                                Locale.US,
+                                "%s (%.1f° · %.1fms)",
+                                it.deviceName,
+                                it.horizontalFovDeg,
+                                it.frameReadoutTimeMs,
+                            )
+                        } ?: "Smartphone default (68.0° · 12.0ms)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickDeviceJson,
+                            enabled = !state.isLoadingDeviceProfile && !state.isExporting,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_pick_device_json_button"),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                text = if (deviceProfile != null) "Change .json" else "Select .json",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        if (deviceProfile != null) {
+                            OutlinedButton(
+                                onClick = onClearDeviceJson,
+                                enabled = !state.isLoadingDeviceProfile && !state.isExporting,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_clear_device_json_button"),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_remove),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
                     }
                 }
             }
