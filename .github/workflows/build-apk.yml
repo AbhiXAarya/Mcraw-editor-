@@ -56,12 +56,12 @@ jobs:
           "${SDKMANAGER}" --install \
             "platform-tools" \
             "cmake;3.22.1" \
-            "ndk;27.2.12479018"
+            "ndk;28.2.13676358"
 
           "${SDKMANAGER}" --install "platforms;android-37" || echo "Note: platforms;android-37 will be resolved by Gradle"
 
-          echo "ANDROID_NDK_HOME=${SDK_DIR}/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=${SDK_DIR}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_DIR}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${SDK_DIR}/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "${SDK_DIR}/cmake/3.22.1/bin" >> "$GITHUB_PATH"
 
       - name: Prepare .env and debug.keystore

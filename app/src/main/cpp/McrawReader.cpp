@@ -450,7 +450,7 @@ McrawStatus McrawReader::loadGyroSamples(std::vector<MotionSample>& outSamples) 
         outSamples.reserve(nativeGyro.size());
         for (const auto& s : nativeGyro) {
             outSamples.push_back(MotionSample{
-                .timestampNs = static_cast<int64_t>(s.timestamp),
+                .timestampNs = static_cast<int64_t>(s.timestampNs),
                 .x = static_cast<float>(s.x),
                 .y = static_cast<float>(s.y),
                 .z = static_cast<float>(s.z),
@@ -487,7 +487,7 @@ McrawStatus McrawReader::loadAccelSamples(std::vector<MotionSample>& outSamples)
         outSamples.reserve(nativeAccel.size());
         for (const auto& s : nativeAccel) {
             outSamples.push_back(MotionSample{
-                .timestampNs = static_cast<int64_t>(s.timestamp),
+                .timestampNs = static_cast<int64_t>(s.timestampNs),
                 .x = static_cast<float>(s.x),
                 .y = static_cast<float>(s.y),
                 .z = static_cast<float>(s.z),
