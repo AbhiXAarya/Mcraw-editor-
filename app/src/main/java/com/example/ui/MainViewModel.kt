@@ -1,0 +1,356 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.encoder.EncoderCapability
+import com.example.encoder.ExportProgress
+import com.example.encoder.ExportRequest
+import com.example.encoder.ExportSummary
+import com.example.encoder.HevcVideoEncoder
+import com.example.nativebridge.GyroflowNativeEngine
+import com.example.nativebridge.McrawContainerInfo
+import com.example.nativebridge.McrawException
+import com.example.nativebridge.McrawNativeReader
+import com.example.pipeline.CubeLut3D
+import com.example.pipeline.CubeLutParser
+import com.example.pipeline.DcpProfile
+import com.example.pipeline.DcpProfileParser
+import com.example.pipeline.LogCurve
+import com.example.pipeline.TargetGamut
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
+
+data class SelectedClip(
+    val uri: Uri,
+    val displayName: String,
+    val info: McrawContainerInfo?,
+    val probeError: String? = null,
+)
+
+data class MainUiState(
+    val selectedClip: SelectedClip? = null,
+    val isInspectingClip: Boolean = false,
+    val targetGamut: TargetGamut = TargetGamut.ARRI_WIDE_GAMUT_3,
+    val logCurve: LogCurve = LogCurve.ARRI_LOG_C3,
+    val highlightRecoveryEnabled: Boolean = true,
+    val highlightRecoveryStrength: Float = 0.85f,
+    val denoiseEnabled: Boolean = true,
+    val denoiseStrength: Float = 0.45f,
+    val stabilizationEnabled: Boolean = true,
+    val smoothness: Float = 0.55f,
+    val dcpProfile: DcpProfile? = null,
+    val isLoadingDcp: Boolean = false,
+    val cubeLut: CubeLut3D? = null,
+    val isLoadingLut: Boolean = false,
+    val lutIntensity: Float = 1.0f,
+    val isExporting: Boolean = false,
+    val exportProgress: ExportProgress? = null,
+    val lastSummary: ExportSummary? = null,
+    val errorMessage: String? = null,
+    val encoderCapability: EncoderCapability? = null,
+    val isDecoderLinked: Boolean = false,
+    val gyroBackendName: String = "native_so3",
+) {
+    val canExport: Boolean
+        get() = selectedClip != null &&
+            selectedClip.info != null &&
+            !isExporting &&
+            !isInspectingClip
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val _uiState = MutableStateFlow(MainUiState())
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    // Dedicated single-threaded dispatcher so EGLContext remains pinned to one OS thread
+    private val glExportExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "RawCineGlExport").apply { isDaemon = true }
+    }
+    private val glExportDispatcher = glExportExecutor.asCoroutineDispatcher()
+
+    private var activeExportJob: Job? = null
+
+    init {
+        probeSystemCapabilities()
+    }
+
+    private fun probeSystemCapabilities() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val encoderCap = runCatching { HevcVideoEncoder.queryBestHevcEncoder() }.getOrNull()
+            val decoderLinked = runCatching {
+                McrawNativeReader().use { it.isDecoderLinked }
+            }.getOrDefault(false)
+            val gyroBackend = runCatching {
+                GyroflowNativeEngine().use { it.backendName }
+            }.getOrDefault("native_so3")
+
+            _uiState.update {
+                it.copy(
+                    encoderCapability = encoderCap,
+                    isDecoderLinked = decoderLinked,
+                    gyroBackendName = gyroBackend,
+                )
+            }
+        }
+    }
+
+    fun onClipSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        val displayName = queryDisplayName(context, uri) ?: "clip.mcraw"
+
+        _uiState.update {
+            it.copy(
+                selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null),
+                isInspectingClip = true,
+                errorMessage = null,
+                lastSummary = null,
+                exportProgress = null,
+            )
+        }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    McrawNativeReader().use { reader ->
+                        reader.open(context.contentResolver, uri)
+                    }
+                }
+            }
+
+            result.onSuccess { info ->
+                _uiState.update {
+                    it.copy(
+                        selectedClip = SelectedClip(
+                            uri = uri,
+                            displayName = displayName,
+                            info = info,
+                        ),
+                        isInspectingClip = false,
+                        errorMessage = null,
+                    )
+                }
+            }.onFailure { err ->
+                val message = when (err) {
+                    is McrawException -> err.message ?: "Failed to open .mcraw container"
+                    else -> err.message ?: "Unexpected error reading .mcraw file"
+                }
+                _uiState.update {
+                    it.copy(
+                        selectedClip = SelectedClip(
+                            uri = uri,
+                            displayName = displayName,
+                            info = null,
+                            probeError = message,
+                        ),
+                        isInspectingClip = false,
+                        errorMessage = message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectGamut(gamut: TargetGamut) {
+        _uiState.update { it.copy(targetGamut = gamut, errorMessage = null) }
+    }
+
+    fun selectLogCurve(curve: LogCurve) {
+        _uiState.update { it.copy(logCurve = curve, errorMessage = null) }
+    }
+
+    fun setHighlightRecoveryEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(highlightRecoveryEnabled = enabled) }
+    }
+
+    fun setHighlightRecoveryStrength(strength: Float) {
+        _uiState.update { it.copy(highlightRecoveryStrength = strength.coerceIn(0f, 1f)) }
+    }
+
+    fun setDenoiseEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(denoiseEnabled = enabled) }
+    }
+
+    fun setDenoiseStrength(strength: Float) {
+        _uiState.update { it.copy(denoiseStrength = strength.coerceIn(0f, 1f)) }
+    }
+
+    fun setStabilizationEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(stabilizationEnabled = enabled) }
+    }
+
+    fun setSmoothness(value: Float) {
+        _uiState.update { it.copy(smoothness = value.coerceIn(0f, 1f)) }
+    }
+
+    fun onDcpSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingDcp = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { DcpProfileParser.parse(context.contentResolver, uri) }
+            }
+            result.onSuccess { profile ->
+                _uiState.update {
+                    it.copy(dcpProfile = profile, isLoadingDcp = false, errorMessage = null)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingDcp = false,
+                        errorMessage = err.message ?: "Failed to parse .dcp camera profile",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDcp() {
+        _uiState.update { it.copy(dcpProfile = null) }
+    }
+
+    fun onCubeLutSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingLut = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { CubeLutParser.parse(context.contentResolver, uri) }
+            }
+            result.onSuccess { lut ->
+                _uiState.update {
+                    it.copy(cubeLut = lut, isLoadingLut = false, errorMessage = null)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingLut = false,
+                        errorMessage = err.message ?: "Failed to parse .cube 3D LUT",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearCubeLut() {
+        _uiState.update { it.copy(cubeLut = null) }
+    }
+
+    fun setLutIntensity(value: Float) {
+        _uiState.update { it.copy(lutIntensity = value.coerceIn(0f, 1f)) }
+    }
+
+    fun suggestedOutputFilename(): String {
+        val state = _uiState.value
+        val base = state.selectedClip?.displayName
+            ?.substringBeforeLast('.')
+            ?.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            ?: "rawcine_export"
+        return "${base}_${state.targetGamut.shortLabel}_${state.logCurve.shortLabel}_10bit.mp4"
+    }
+
+    fun startExport(outputUri: Uri) {
+        val state = _uiState.value
+        val clip = state.selectedClip ?: return
+        if (clip.info == null || state.isExporting) return
+
+        val request = ExportRequest(
+            inputUri = clip.uri,
+            outputUri = outputUri,
+            targetGamut = state.targetGamut,
+            logCurve = state.logCurve,
+            highlightRecoveryEnabled = state.highlightRecoveryEnabled,
+            highlightRecoveryStrength = state.highlightRecoveryStrength,
+            denoiseEnabled = state.denoiseEnabled,
+            denoiseStrength = state.denoiseStrength,
+            stabilizationEnabled = state.stabilizationEnabled,
+            smoothness = state.smoothness,
+            dcpProfile = state.dcpProfile,
+            cubeLut = state.cubeLut,
+            lutIntensity = state.lutIntensity,
+        )
+
+        _uiState.update {
+            it.copy(
+                isExporting = true,
+                lastSummary = null,
+                errorMessage = null,
+                exportProgress = null,
+            )
+        }
+
+        activeExportJob = viewModelScope.launch {
+            try {
+                val summary = withContext(glExportDispatcher) {
+                    HevcVideoEncoder.exportMcrawToHevc(
+                        context = getApplication(),
+                        request = request,
+                        onProgress = { progress ->
+                            _uiState.update { current ->
+                                current.copy(exportProgress = progress)
+                            }
+                        },
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        lastSummary = summary,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgress = null,
+                        errorMessage = "Export cancelled.",
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgress = null,
+                        errorMessage = t.message ?: "10-bit HEVC export failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelExport() {
+        activeExportJob?.cancel()
+        activeExportJob = null
+    }
+
+    fun dismissError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? =
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+        }.getOrNull()
+
+    override fun onCleared() {
+        activeExportJob?.cancel()
+        glExportDispatcher.close()
+        glExportExecutor.shutdown()
+        super.onCleared()
+    }
+}

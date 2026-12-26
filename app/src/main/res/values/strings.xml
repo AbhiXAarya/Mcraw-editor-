@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">RawCine</string>
+    <string name="hero_subtitle">RAW Highlight Recovery · Gyro Stabilization · 10-bit HEVC</string>
+    <string name="section_source_clip">Source Clip</string>
+    <string name="section_color_pipeline">Color Pipeline</string>
+    <string name="section_processing">RAW Processing &amp; Gyro</string>
+    <string name="action_import_mcraw">Import .mcraw Clip</string>
+    <string name="action_cancel_export">Cancel Export</string>
+    <string name="action_export_disabled">Select .mcraw to Export 10-bit HEVC</string>
+    <string name="label_wide_gamut">Wide Gamut</string>
+    <string name="label_log_curve">Transfer Curve</string>
+    <string name="label_highlight_recovery">Highlight Reconstruction</string>
+    <string name="desc_highlight_recovery">1-channel &amp; 2-channel clipped recovery</string>
+    <string name="label_denoise">Adaptive Denoise</string>
+    <string name="desc_denoise">ISO &amp; NoiseProfile YCbCr edge-preserving NR</string>
+    <string name="label_gyro_stabilization">Gyro Stabilization</string>
+    <string name="desc_gyro_stabilization">Rolling-shutter homography &amp; lens warp</string>
+    <string name="section_profiles_luts">DCP Profile &amp; 3D LUT</string>
+    <string name="label_dcp_profile">CAMERA PROFILE (.DCP)</string>
+    <string name="hint_dcp_default">Using embedded .mcraw matrices</string>
+    <string name="action_load_dcp">Add .dcp</string>
+    <string name="cd_clear_dcp">Remove DCP profile</string>
+    <string name="label_cube_lut">3D LUT (.CUBE)</string>
+    <string name="hint_cube_optional">None (pure Log/HDR output)</string>
+    <string name="action_load_cube">Add .cube</string>
+    <string name="cd_clear_lut">Remove .cube LUT</string>
+    <string name="cd_hero_lens">Anamorphic cinema lens in grading studio</string>
+    <string name="cd_replace_clip">Change source .mcraw clip</string>
+    <string name="cd_dismiss_error">Dismiss error message</string>
+</resources>

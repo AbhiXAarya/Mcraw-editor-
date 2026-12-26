@@ -1,0 +1,6 @@
+{
+  "name": "RawCine",
+  "description": "Native Android MotionCam .mcraw processor with RAW highlight reconstruction, gyro stabilization, Wide Gamut/Log conversion, and 10-bit HEVC export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
