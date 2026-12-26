@@ -5,8 +5,8 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
     inputs:
-      build_native_deps:
-        description: "Also cross-compile motioncam-decoder & gyroflow_core (arm64-v8a)"
+      build_gyroflow_core:
+        description: "Also compile Rust gyroflow_core (optional; built-in C++20 SO(3) gyro works without it)"
         required: false
         default: false
         type: boolean
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Debug APK
+    name: Build Debug APK (with .mcraw decoder)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -30,9 +30,12 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Configure Android SDK, NDK, and CMake
+      - name: Configure Android SDK, NDK, CMake, and Ninja
         shell: bash
         run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
@@ -57,6 +60,9 @@ jobs:
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
 
+          CMAKE_BIN_DIR="${SDK_DIR}/cmake/3.22.1/bin"
+          echo "${CMAKE_BIN_DIR}" >> "$GITHUB_PATH"
+
       - name: Ensure .env and debug.keystore exist
         shell: bash
         run: |
@@ -79,12 +85,17 @@ jobs:
             fi
           fi
 
-      - name: Build motioncam-decoder & gyroflow_core (optional)
-        if: ${{ inputs.build_native_deps == true }}
+      - name: Build libmotioncam_decoder.a (arm64-v8a)
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
+          chmod +x scripts/build_native_deps.sh
+          ANDROID_API=24 BUILD_GYROFLOW=0 bash scripts/build_native_deps.sh
+          ls -lh app/src/main/cpp/third_party/prebuilt/arm64-v8a/
+
+      - name: Build optional Rust gyroflow_core (manual trigger only)
+        if: ${{ inputs.build_gyroflow_core == true }}
+        shell: bash
+        run: |
           if ! command -v cargo >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -92,13 +103,18 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add aarch64-linux-android
           command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
-          ANDROID_API=24 bash scripts/build_native_deps.sh
+          ANDROID_API=24 BUILD_GYROFLOW=1 bash scripts/build_native_deps.sh
 
       - name: Build Debug APK with Gradle
         shell: bash
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK exists
+        shell: bash
+        run: |
+          ls -lh app/build/outputs/apk/debug/*.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

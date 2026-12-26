@@ -69,6 +69,7 @@ if(EXISTS "${MOTIONCAM_PREBUILT_LIB}")
     target_include_directories(rawcine_engine PRIVATE
         "${MOTIONCAM_SRC_DIR}/lib/include"
         "${MOTIONCAM_SRC_DIR}/include"
+        "${MOTIONCAM_SRC_DIR}/thirdparty"
     )
     target_link_libraries(rawcine_engine PRIVATE motioncam_decoder)
     target_compile_definitions(rawcine_engine PRIVATE RAWCINE_HAS_MOTIONCAM_DECODER=1)
@@ -81,6 +82,7 @@ elseif(EXISTS "${MOTIONCAM_PREBUILT_ALT}")
     target_include_directories(rawcine_engine PRIVATE
         "${MOTIONCAM_SRC_DIR}/lib/include"
         "${MOTIONCAM_SRC_DIR}/include"
+        "${MOTIONCAM_SRC_DIR}/thirdparty"
     )
     target_link_libraries(rawcine_engine PRIVATE motioncam_decoder)
     target_compile_definitions(rawcine_engine PRIVATE RAWCINE_HAS_MOTIONCAM_DECODER=1)
@@ -96,6 +98,7 @@ elseif(EXISTS "${MOTIONCAM_SRC_DIR}/CMakeLists.txt")
     target_include_directories(rawcine_engine PRIVATE
         "${MOTIONCAM_SRC_DIR}/lib/include"
         "${MOTIONCAM_SRC_DIR}/include"
+        "${MOTIONCAM_SRC_DIR}/thirdparty"
     )
     target_compile_definitions(rawcine_engine PRIVATE RAWCINE_HAS_MOTIONCAM_DECODER=1)
     message(STATUS "Building motioncam-decoder from source: ${MOTIONCAM_SRC_DIR}")
