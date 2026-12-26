@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build RawCine APK
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       build_native_deps:
-        description: "Clone & cross-compile motioncam-decoder and gyroflow_core (arm64-v8a)"
+        description: "Also cross-compile motioncam-decoder & gyroflow_core (arm64-v8a)"
         required: false
         default: false
         type: boolean
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build RawCine Debug APK
+    name: Build Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -30,58 +30,77 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK, NDK, and CMake
-        uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            ndk;27.2.12479018
-            cmake;3.22.1
+      - name: Configure Android SDK, NDK, and CMake
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
 
-      - name: Configure Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+          SDKMANAGER="$(find "${SDK_DIR}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "ERROR: sdkmanager not found under ${SDK_DIR}/cmdline-tools"
+            exit 1
+          fi
+          echo "Using sdkmanager: ${SDKMANAGER}"
 
-      - name: Ensure environment and debug keystore exist
+          set +o pipefail
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          "${SDKMANAGER}" --install \
+            "platform-tools" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+
+          NDK_DIR="${SDK_DIR}/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Ensure .env and debug.keystore exist
+        shell: bash
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
           if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+            if [ -f debug.keystore.base64 ] && tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null && [ -s debug.keystore ]; then
+              echo "Decoded debug.keystore from debug.keystore.base64"
             else
-              keytool -genkeypair -v \
+              rm -f debug.keystore
+              keytool -genkeypair -noprompt \
                 -keystore debug.keystore \
                 -storepass android \
                 -alias androiddebugkey \
                 -keypass android \
                 -keyalg RSA -keysize 2048 -validity 10000 \
                 -dname "CN=Android Debug,O=Android,C=US"
+              echo "Generated fresh debug.keystore"
             fi
           fi
 
       - name: Build motioncam-decoder & gyroflow_core (optional)
         if: ${{ inputs.build_native_deps == true }}
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
-          ANDROID_API: "24"
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          source "$HOME/.cargo/env"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add aarch64-linux-android
-          cargo install cargo-ndk --locked
-          bash scripts/build_native_deps.sh
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+          ANDROID_API=24 bash scripts/build_native_deps.sh
 
-      - name: Build Debug APK
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+      - name: Build Debug APK with Gradle
+        shell: bash
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK artifact
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: RawCine-arm64-debug-apk
