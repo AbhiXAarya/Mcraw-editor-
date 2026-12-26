@@ -727,6 +727,7 @@ class HevcVideoEncoder(
             val resolver = context.contentResolver
 
             onProgress(ExportProgress(phase = ExportPhase.OPENING))
+            com.example.nativebridge.NativeEngineLoader.ensureLoaded(context.applicationContext)
 
             McrawNativeReader().use { reader ->
                 val container = reader.open(resolver, request.inputUri, context.cacheDir)

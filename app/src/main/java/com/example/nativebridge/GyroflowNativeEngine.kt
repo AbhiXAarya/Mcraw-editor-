@@ -50,7 +50,7 @@ data class FrameWarpData(
  */
 class GyroflowNativeEngine : Closeable {
 
-    private var nativeHandle: Long = if (NativeEngineLoader.ensureLoaded()) nativeCreate() else 0L
+    private var nativeHandle: Long = 0L
     private var configuredRowBands: Int = DEFAULT_ROW_BANDS
 
     val isGyroflowCoreLinked: Boolean
@@ -72,7 +72,7 @@ class GyroflowNativeEngine : Closeable {
         horizonLockAmount: Double = 0.0,
         rowBands: Int = DEFAULT_ROW_BANDS,
     ) {
-        checkOpen()
+        ensureHandle()
         configuredRowBands = rowBands.coerceIn(1, 128)
         val status = GyroflowStatus.fromCode(
             nativeConfigure(
@@ -201,6 +201,24 @@ class GyroflowNativeEngine : Closeable {
         if (nativeHandle != 0L) {
             nativeDestroy(nativeHandle)
             nativeHandle = 0L
+        }
+    }
+
+    private fun ensureHandle() {
+        if (!NativeEngineLoader.ensureLoaded()) {
+            throw GyroflowException(
+                GyroflowStatus.ENGINE_UNAVAILABLE,
+                NativeEngineLoader.formatUnavailableMessage("Gyroflow Core"),
+            )
+        }
+        if (nativeHandle == 0L) {
+            nativeHandle = nativeCreate()
+            if (nativeHandle == 0L) {
+                throw GyroflowException(
+                    GyroflowStatus.INVALID_HANDLE,
+                    "gf_engine_create() returned null (check Logcat tag RawCineGyro)",
+                )
+            }
         }
     }
 

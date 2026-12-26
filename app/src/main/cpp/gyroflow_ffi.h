@@ -49,6 +49,9 @@ struct GfFrameWarpParams {
     int64_t timestamp_ns;
 };
 
+void gf_engine_init_android(void* java_vm, void* app_context);
+size_t gf_engine_copy_last_error(char* out_buf, size_t max_len);
+
 void* gf_engine_create(void);
 void gf_engine_destroy(void* handle);
 

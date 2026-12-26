@@ -13,6 +13,9 @@ crate-type = ["cdylib", "staticlib"]
 # Points to the cloned Gyroflow core crate inside app/src/main/cpp/third_party/gyroflow
 gyroflow-core = { path = "../gyroflow/src/core", default-features = false }
 
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

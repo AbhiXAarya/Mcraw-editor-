@@ -15,13 +15,41 @@ constexpr const char* kLogTag = "RawCineGyro";
 constexpr const char* kUnavailableMsg =
     "Gyroflow Core (libgyroflow_core.so) is not bundled in this build.";
 
+std::string readRustLastError() {
+#if defined(RAWCINE_HAS_GYROFLOW_CORE) && RAWCINE_HAS_GYROFLOW_CORE
+    char buf[1024]{};
+    const size_t n = gf_engine_copy_last_error(buf, sizeof(buf));
+    if (n > 0) {
+        return std::string(buf, n);
+    }
+#endif
+    return {};
+}
+
 }  // namespace
+
+void GyroflowBridge::initAndroid(void* javaVm, void* appContext) noexcept {
+#if defined(RAWCINE_HAS_GYROFLOW_CORE) && RAWCINE_HAS_GYROFLOW_CORE
+    if (javaVm != nullptr && appContext != nullptr) {
+        gf_engine_init_android(javaVm, appContext);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "Initialized Gyroflow Android context (ndk-context)");
+    }
+#else
+    (void)javaVm;
+    (void)appContext;
+#endif
+}
 
 GyroflowBridge::GyroflowBridge() noexcept {
 #if defined(RAWCINE_HAS_GYROFLOW_CORE) && RAWCINE_HAS_GYROFLOW_CORE
     mRustHandle = gf_engine_create();
     if (mRustHandle == nullptr) {
-        setError("gf_engine_create() returned null");
+        const std::string detail = readRustLastError();
+        if (!detail.empty()) {
+            setError("gf_engine_create() failed: " + detail);
+        } else {
+            setError("gf_engine_create() returned null");
+        }
     }
 #else
     __android_log_print(ANDROID_LOG_WARN, kLogTag, "%s", kUnavailableMsg);
@@ -106,7 +134,9 @@ GyroflowStatus GyroflowBridge::configure(const StabilizationConfig& config) {
         mConfig.horizonLockAmount
     );
     if (rc != GF_OK) {
-        setError("gf_engine_configure failed with code " + std::to_string(rc));
+        const std::string detail = readRustLastError();
+        setError("gf_engine_configure failed with code " + std::to_string(rc) +
+                 (detail.empty() ? "" : ": " + detail));
         return GyroflowStatus::ComputeFailed;
     }
 
@@ -158,7 +188,9 @@ GyroflowStatus GyroflowBridge::setLensCalibration(const LensCalibration& lens) {
     };
     const int32_t rc = gf_engine_set_lens(mRustHandle, &cLens);
     if (rc != GF_OK) {
-        setError("gf_engine_set_lens failed with code " + std::to_string(rc));
+        const std::string detail = readRustLastError();
+        setError("gf_engine_set_lens failed with code " + std::to_string(rc) +
+                 (detail.empty() ? "" : ": " + detail));
         return GyroflowStatus::ComputeFailed;
     }
     return GyroflowStatus::Ok;
@@ -215,7 +247,9 @@ GyroflowStatus GyroflowBridge::loadImuSamples(
         safeOrient.c_str()
     );
     if (rc != GF_OK) {
-        setError("gf_engine_load_imu failed with code " + std::to_string(rc));
+        const std::string detail = readRustLastError();
+        setError("gf_engine_load_imu failed with code " + std::to_string(rc) +
+                 (detail.empty() ? "" : ": " + detail));
         return GyroflowStatus::ComputeFailed;
     }
 
@@ -262,7 +296,9 @@ GyroflowStatus GyroflowBridge::computeFrameWarp(
         &cParams
     );
     if (rc != GF_OK) {
-        setError("gf_engine_compute_frame_warp failed with code " + std::to_string(rc));
+        const std::string detail = readRustLastError();
+        setError("gf_engine_compute_frame_warp failed with code " + std::to_string(rc) +
+                 (detail.empty() ? "" : ": " + detail));
         return GyroflowStatus::ComputeFailed;
     }
     outResult.rowCount = cParams.row_count;

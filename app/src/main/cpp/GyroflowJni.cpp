@@ -5,15 +5,41 @@
 #include <cstring>
 #include <vector>
 
+#include <mutex>
+
 namespace {
 
 rawcine::GyroflowBridge* fromHandle(jlong handle) noexcept {
     return reinterpret_cast<rawcine::GyroflowBridge*>(static_cast<intptr_t>(handle));
 }
 
+std::once_flag gAndroidInitFlag;
+jobject gAppContextGlobalRef = nullptr;
+
 }  // namespace
 
 extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_example_nativebridge_NativeEngineLoader_nativeInitAndroid(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jobject appContext
+) {
+    if (env == nullptr || appContext == nullptr) {
+        return;
+    }
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK || vm == nullptr) {
+        return;
+    }
+    std::call_once(gAndroidInitFlag, [env, vm, appContext]() {
+        gAppContextGlobalRef = env->NewGlobalRef(appContext);
+        if (gAppContextGlobalRef != nullptr) {
+            rawcine::GyroflowBridge::initAndroid(vm, gAppContextGlobalRef);
+        }
+    });
+}
 
 JNIEXPORT jboolean JNICALL
 Java_com_example_nativebridge_GyroflowNativeEngine_nativeIsGyroflowCoreLinked(

@@ -70,6 +70,7 @@ public:
     GyroflowBridge(const GyroflowBridge&) = delete;
     GyroflowBridge& operator=(const GyroflowBridge&) = delete;
 
+    static void initAndroid(void* javaVm, void* appContext) noexcept;
     static bool isGyroflowCoreLinked() noexcept;
     static const char* getBackendName() noexcept;
 

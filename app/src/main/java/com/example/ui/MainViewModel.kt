@@ -242,7 +242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun probeSystemCapabilities() {
         viewModelScope.launch(Dispatchers.IO) {
             val capability = runCatching { HevcVideoEncoder.queryBestHevcEncoder() }.getOrNull()
-            val engineLoaded = NativeEngineLoader.ensureLoaded()
+            val engineLoaded = NativeEngineLoader.ensureLoaded(getApplication())
             val decoderLinked = if (engineLoaded) {
                 runCatching { McrawNativeReader().use { it.isDecoderLinked } }.getOrDefault(false)
             } else {

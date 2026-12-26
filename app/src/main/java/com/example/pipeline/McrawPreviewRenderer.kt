@@ -32,6 +32,7 @@ object McrawPreviewRenderer {
         frameIndex: Int,
         settings: RenderSettings,
     ): Bitmap {
+        com.example.nativebridge.NativeEngineLoader.ensureLoaded(context.applicationContext)
         McrawNativeReader().use { reader ->
             val container = reader.open(context.contentResolver, clipUri, context.cacheDir)
             require(container.frameCount > 0) { "Clip has no decodable frames" }

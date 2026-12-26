@@ -3,10 +3,12 @@
 //! horizon lock, IMU axis orientation mapping, and lens distortion warping)
 //! to RawCine C++20.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::any::Any;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::{Mutex, Once};
 
 use gyroflow_core::gyro_source::TimeIMU;
 use gyroflow_core::lens_profile::LensProfile;
@@ -19,6 +21,44 @@ pub const GF_ERR_INVALID_ARG: i32 = -2;
 pub const GF_ERR_NO_IMU: i32 = -3;
 pub const GF_ERR_COMPUTE: i32 = -4;
 pub const GF_ERR_PANIC: i32 = -5;
+
+static LAST_ERROR: Mutex<Option<CString>> = Mutex::new(None);
+static INIT_HOOK_ONCE: Once = Once::new();
+#[cfg(target_os = "android")]
+static INIT_ANDROID_ONCE: Once = Once::new();
+
+fn set_last_error(msg: impl Into<String>) {
+    let raw = msg.into().replace('\0', " ");
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        *guard = CString::new(raw).ok();
+    }
+}
+
+fn clear_last_error() {
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        *guard = None;
+    }
+}
+
+fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "Unknown Rust panic".to_string()
+    }
+}
+
+fn install_panic_hook_once() {
+    INIT_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            set_last_error(info.to_string());
+            prev(info);
+        }));
+    });
+}
 
 /// C-compatible nanosecond-timestamped IMU sample matching `rawcine::MotionSample`.
 #[repr(C)]
@@ -329,10 +369,61 @@ impl GfEngine {
 }
 
 #[no_mangle]
+pub extern "C" fn gf_engine_init_android(java_vm: *mut c_void, app_context: *mut c_void) {
+    install_panic_hook_once();
+    if java_vm.is_null() || app_context.is_null() {
+        set_last_error("gf_engine_init_android received null JavaVM or Application Context");
+        return;
+    }
+    #[cfg(target_os = "android")]
+    {
+        INIT_ANDROID_ONCE.call_once(|| unsafe {
+            ndk_context::initialize_android_context(java_vm, app_context);
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (java_vm, app_context);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gf_engine_copy_last_error(out_buf: *mut c_char, max_len: usize) -> usize {
+    if out_buf.is_null() || max_len == 0 {
+        return 0;
+    }
+    let guard = match LAST_ERROR.lock() {
+        Ok(g) => g,
+        Err(_) => return 0,
+    };
+    let Some(ref cstr) = *guard else {
+        unsafe {
+            *out_buf = 0;
+        }
+        return 0;
+    };
+    let bytes = cstr.as_bytes();
+    let copy_len = bytes.len().min(max_len - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, copy_len);
+        *out_buf.add(copy_len) = 0;
+    }
+    copy_len
+}
+
+#[no_mangle]
 pub extern "C" fn gf_engine_create() -> *mut c_void {
+    install_panic_hook_once();
+    clear_last_error();
     match catch_unwind(|| Box::into_raw(Box::new(GfEngine::new())) as *mut c_void) {
         Ok(ptr) => ptr,
-        Err(_) => ptr::null_mut(),
+        Err(payload) => {
+            let has_hook_msg = LAST_ERROR.lock().ok().and_then(|g| g.clone()).is_some();
+            if !has_hook_msg {
+                set_last_error(format_panic_payload(&*payload));
+            }
+            ptr::null_mut()
+        }
     }
 }
 
