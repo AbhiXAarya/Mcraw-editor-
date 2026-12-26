@@ -4,21 +4,19 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      build_gyroflow_core:
-        description: "Also compile Rust gyroflow_core (optional; built-in C++20 SO(3) gyro works without it)"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-apk:
-    name: Build Debug APK (with .mcraw decoder)
+  build:
+    name: Build arm64 Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -30,25 +28,29 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Configure Android SDK, NDK, CMake, and Ninja
+      - name: Install Ninja and check tools
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build git unzip
 
+      - name: Configure Android SDK, NDK, and CMake
+        shell: bash
+        run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
 
-          SDKMANAGER="$(find "${SDK_DIR}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          SDKMANAGER="$(find "${SDK_DIR}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -z "${SDKMANAGER}" ]; then
-            echo "ERROR: sdkmanager not found under ${SDK_DIR}/cmdline-tools"
+            echo "ERROR: sdkmanager not found in ${SDK_DIR}/cmdline-tools"
+            ls -la "${SDK_DIR}" || true
             exit 1
           fi
           echo "Using sdkmanager: ${SDKMANAGER}"
 
           set +o pipefail
-          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          yes | "${SDKMANAGER}" --licenses > /dev/null 2>&1 || true
           set -o pipefail
 
           "${SDKMANAGER}" --install \
@@ -56,14 +58,14 @@ jobs:
             "cmake;3.22.1" \
             "ndk;27.2.12479018"
 
-          NDK_DIR="${SDK_DIR}/ndk/27.2.12479018"
-          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
+          # Pre-install API 37 platform if available (otherwise Gradle will resolve it)
+          "${SDKMANAGER}" --install "platforms;android-37" || echo "Note: platforms;android-37 not pre-installed via sdkmanager"
 
-          CMAKE_BIN_DIR="${SDK_DIR}/cmake/3.22.1/bin"
-          echo "${CMAKE_BIN_DIR}" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=${SDK_DIR}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${SDK_DIR}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "${SDK_DIR}/cmake/3.22.1/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure .env and debug.keystore exist
+      - name: Prepare .env and debug.keystore
         shell: bash
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
@@ -71,7 +73,7 @@ jobs:
           fi
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ] && tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null && [ -s debug.keystore ]; then
-              echo "Decoded debug.keystore from debug.keystore.base64"
+              echo "Decoded debug.keystore"
             else
               rm -f debug.keystore
               keytool -genkeypair -noprompt \
@@ -88,32 +90,54 @@ jobs:
       - name: Build libmotioncam_decoder.a (arm64-v8a)
         shell: bash
         run: |
-          chmod +x scripts/build_native_deps.sh
-          ANDROID_API=24 BUILD_GYROFLOW=0 bash scripts/build_native_deps.sh
-          ls -lh app/src/main/cpp/third_party/prebuilt/arm64-v8a/
+          set -euo pipefail
+          THIRD_PARTY="app/src/main/cpp/third_party"
+          MOTIONCAM_DIR="${THIRD_PARTY}/motioncam-decoder"
+          PREBUILT_DIR="${THIRD_PARTY}/prebuilt/arm64-v8a"
+          TOOLCHAIN="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
 
-      - name: Build optional Rust gyroflow_core (manual trigger only)
-        if: ${{ inputs.build_gyroflow_core == true }}
-        shell: bash
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup target add aarch64-linux-android
-          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
-          ANDROID_API=24 BUILD_GYROFLOW=1 bash scripts/build_native_deps.sh
+          mkdir -p "${PREBUILT_DIR}" "${THIRD_PARTY}/include"
+          rm -rf "${MOTIONCAM_DIR}"
+
+          git clone --depth 1 --recurse-submodules \
+            https://github.com/mirsadm/motioncam-decoder.git "${MOTIONCAM_DIR}"
+
+          echo "=== motioncam-decoder layout ==="
+          find "${MOTIONCAM_DIR}" -maxdepth 3 -not -path '*/.git/*' | sort | head -n 60
+
+          cmake -S "${MOTIONCAM_DIR}" -B "${MOTIONCAM_DIR}/build-arm64-v8a" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_shared \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_CXX_FLAGS="-Wno-error" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTING=OFF
+
+          cmake --build "${MOTIONCAM_DIR}/build-arm64-v8a" \
+            --target motioncam_decoder \
+            --config Release \
+            -j "$(nproc)"
+
+          find "${MOTIONCAM_DIR}/build-arm64-v8a" -maxdepth 4 -name "libmotioncam*.a" \
+            -exec cp -v {} "${PREBUILT_DIR}/" \;
+
+          echo "=== Prebuilt decoder archive ==="
+          ls -lh "${PREBUILT_DIR}/"
 
       - name: Build Debug APK with Gradle
         shell: bash
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace
-
-      - name: Verify APK exists
-        shell: bash
-        run: |
+          ./gradlew :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace
           ls -lh app/build/outputs/apk/debug/*.apk
 
       - name: Upload APK Artifact

@@ -12,7 +12,9 @@
 
 #if defined(RAWCINE_HAS_MOTIONCAM_DECODER) && RAWCINE_HAS_MOTIONCAM_DECODER
 #include <motioncam/Decoder.hpp>
+#if defined(__has_include) && __has_include(<motioncam/AudioInterface.hpp>)
 #include <motioncam/AudioInterface.hpp>
+#endif
 #endif
 
 namespace rawcine {
