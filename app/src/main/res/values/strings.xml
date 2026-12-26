@@ -24,6 +24,12 @@
     <string name="hint_cube_optional">None (pure Log/HDR output)</string>
     <string name="action_load_cube">Add .cube</string>
     <string name="cd_clear_lut">Remove .cube LUT</string>
+    <string name="section_external_gyro">External Gyro Fallback</string>
+    <string name="desc_external_gyro_missing">No embedded v6 gyro found. Add a .gcsv log (and optional device .json) for automatic sync &amp; stabilization.</string>
+    <string name="action_select_gcsv">Select .gcsv File</string>
+    <string name="action_select_device_json">Select Device .json (Optional)</string>
+    <string name="cd_clear_device_json">Reset saved device profile to default</string>
+    <string name="action_export_needs_gcsv">Select .gcsv File to Export</string>
     <string name="cd_hero_lens">Anamorphic cinema lens in grading studio</string>
     <string name="cd_replace_clip">Change source .mcraw clip</string>
     <string name="cd_dismiss_error">Dismiss error message</string>

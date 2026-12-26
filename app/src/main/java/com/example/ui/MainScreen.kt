@@ -122,6 +122,22 @@ fun MainScreen(
         }
     }
 
+    val pickGcsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onGcsvSelected(uri)
+        }
+    }
+
+    val pickDeviceJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onDeviceProfileSelected(uri)
+        }
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -158,6 +174,20 @@ fun MainScreen(
                         pickMcrawLauncher.launch(arrayOf("*/*"))
                     },
                 )
+
+                // Fallback UI: shown ONLY when loaded clip lacks embedded MotionCam v6 gyro data
+                AnimatedVisibility(
+                    visible = state.isMissingEmbeddedGyro,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    ExternalGyroFallbackCard(
+                        state = state,
+                        onPickGcsv = { pickGcsvLauncher.launch(arrayOf("*/*")) },
+                        onPickDeviceJson = { pickDeviceJsonLauncher.launch(arrayOf("*/*")) },
+                        onClearDeviceJson = viewModel::clearDeviceProfile,
+                    )
+                }
 
                 AnimatedVisibility(
                     visible = state.errorMessage != null,
@@ -423,6 +453,156 @@ private fun ClipSourceCard(
                         label = "Gyro",
                         value = if (info.gyroSampleCount > 0) "${info.gyroSampleCount}" else "None",
                         modifier = Modifier.weight(0.8f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExternalGyroFallbackCard(
+    state: MainUiState,
+    onPickGcsv: () -> Unit,
+    onPickDeviceJson: () -> Unit,
+    onClearDeviceJson: () -> Unit,
+) {
+    val gcsv = state.externalGcsv
+    val profile = state.deviceProfile
+    StudioCard(
+        title = stringResource(R.string.section_external_gyro),
+        icon = Icons.Outlined.Tune,
+        trailing = {
+            StatusPill(
+                label = if (gcsv != null) "AUTO SYNC" else "GYRO NEEDED",
+                dotColor = if (gcsv != null) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+            )
+        },
+    ) {
+        Text(
+            text = stringResource(R.string.desc_external_gyro_missing),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // Button 1: Select .gcsv File (Required)
+        OutlinedButton(
+            onClick = onPickGcsv,
+            enabled = !state.isLoadingGcsv && !state.isExporting,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 50.dp)
+                .testTag("select_gcsv_button"),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(
+                1.dp,
+                if (gcsv != null) {
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
+                } else {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                },
+            ),
+        ) {
+            if (state.isLoadingGcsv) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.FolderOpen,
+                    contentDescription = null,
+                    tint = if (gcsv != null) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = gcsv?.let { "${it.displayName} (${it.sampleCount} samples)" }
+                    ?: stringResource(R.string.action_select_gcsv),
+                style = MaterialTheme.typography.labelLarge,
+                color = if (gcsv != null) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        // Button 2: Select Device .json (Optional)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onPickDeviceJson,
+                enabled = !state.isLoadingDeviceProfile && !state.isExporting,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("select_device_json_button"),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            ) {
+                if (state.isLoadingDeviceProfile) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = profile?.let {
+                        String.format(
+                            Locale.US,
+                            "%s (%.1f° · %.1fms)",
+                            it.deviceName,
+                            it.horizontalFovDeg,
+                            it.frameReadoutTimeMs,
+                        )
+                    } ?: stringResource(R.string.action_select_device_json),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (profile != null) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (profile != null) {
+                IconButton(
+                    onClick = onClearDeviceJson,
+                    modifier = Modifier.testTag("clear_device_json_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = stringResource(R.string.cd_clear_device_json),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -1042,10 +1222,13 @@ private fun ExportActionBar(
                             modifier = Modifier.size(20.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        val label = if (state.canExport) {
-                            "Export ${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} 10-bit"
-                        } else {
-                            stringResource(R.string.action_export_disabled)
+                        val label = when {
+                            state.canExport ->
+                                "Export ${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} 10-bit"
+                            state.isMissingEmbeddedGyro && state.stabilizationEnabled && state.externalGcsv == null ->
+                                stringResource(R.string.action_export_needs_gcsv)
+                            else ->
+                                stringResource(R.string.action_export_disabled)
                         }
                         Text(
                             text = label,

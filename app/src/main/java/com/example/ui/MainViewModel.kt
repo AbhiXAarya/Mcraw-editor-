@@ -19,6 +19,10 @@ import com.example.pipeline.CubeLut3D
 import com.example.pipeline.CubeLutParser
 import com.example.pipeline.DcpProfile
 import com.example.pipeline.DcpProfileParser
+import com.example.pipeline.DeviceProfile
+import com.example.pipeline.DeviceProfileStore
+import com.example.pipeline.GcsvGyroData
+import com.example.pipeline.GcsvParser
 import com.example.pipeline.LogCurve
 import com.example.pipeline.TargetGamut
 import kotlinx.coroutines.CancellationException
@@ -56,6 +60,10 @@ data class MainUiState(
     val cubeLut: CubeLut3D? = null,
     val isLoadingLut: Boolean = false,
     val lutIntensity: Float = 1.0f,
+    val externalGcsv: GcsvGyroData? = null,
+    val isLoadingGcsv: Boolean = false,
+    val deviceProfile: DeviceProfile? = null,
+    val isLoadingDeviceProfile: Boolean = false,
     val isExporting: Boolean = false,
     val exportProgress: ExportProgress? = null,
     val lastSummary: ExportSummary? = null,
@@ -64,11 +72,20 @@ data class MainUiState(
     val isDecoderLinked: Boolean = false,
     val gyroBackendName: String = "native_so3",
 ) {
+    /** True only when a clip has loaded and contains no embedded MotionCam v6 gyro samples. */
+    val isMissingEmbeddedGyro: Boolean
+        get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount <= 0
+
+    val hasRequiredGyroForExport: Boolean
+        get() = !stabilizationEnabled || !isMissingEmbeddedGyro || externalGcsv != null
+
     val canExport: Boolean
         get() = selectedClip != null &&
             selectedClip.info != null &&
+            hasRequiredGyroForExport &&
             !isExporting &&
-            !isInspectingClip
+            !isInspectingClip &&
+            !isLoadingGcsv
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -86,6 +103,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         probeSystemCapabilities()
+        val savedProfile = DeviceProfileStore.loadLastProfile(application)
+        if (savedProfile != null) {
+            _uiState.update { it.copy(deviceProfile = savedProfile) }
+        }
     }
 
     private fun probeSystemCapabilities() {
@@ -116,6 +137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null),
                 isInspectingClip = true,
+                externalGcsv = null,
                 errorMessage = null,
                 lastSummary = null,
                 exportProgress = null,
@@ -252,6 +274,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(lutIntensity = value.coerceIn(0f, 1f)) }
     }
 
+    fun onGcsvSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingGcsv = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { GcsvParser.parse(context.contentResolver, uri) }
+            }
+            result.onSuccess { gcsv ->
+                _uiState.update {
+                    it.copy(externalGcsv = gcsv, isLoadingGcsv = false, errorMessage = null)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingGcsv = false,
+                        errorMessage = err.message ?: "Failed to parse .gcsv gyro file",
+                    )
+                }
+            }
+        }
+    }
+
+    fun onDeviceProfileSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingDeviceProfile = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val profile = DeviceProfileStore.parse(context.contentResolver, uri)
+                    DeviceProfileStore.saveLastProfile(context, profile)
+                    profile
+                }
+            }
+            result.onSuccess { profile ->
+                _uiState.update {
+                    it.copy(
+                        deviceProfile = profile,
+                        isLoadingDeviceProfile = false,
+                        errorMessage = null,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingDeviceProfile = false,
+                        errorMessage = err.message ?: "Failed to parse device .json profile",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDeviceProfile() {
+        DeviceProfileStore.clearLastProfile(getApplication())
+        _uiState.update { it.copy(deviceProfile = null) }
+    }
+
     fun suggestedOutputFilename(): String {
         val state = _uiState.value
         val base = state.selectedClip?.displayName
@@ -280,6 +359,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dcpProfile = state.dcpProfile,
             cubeLut = state.cubeLut,
             lutIntensity = state.lutIntensity,
+            externalGyroData = if (state.isMissingEmbeddedGyro) state.externalGcsv else null,
+            deviceProfile = if (state.isMissingEmbeddedGyro) state.deviceProfile else null,
         )
 
         _uiState.update {

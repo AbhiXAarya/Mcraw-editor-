@@ -16,6 +16,9 @@ import com.example.nativebridge.McrawFrameInfo
 import com.example.nativebridge.McrawNativeReader
 import com.example.pipeline.CubeLut3D
 import com.example.pipeline.DcpProfile
+import com.example.pipeline.DeviceProfile
+import com.example.pipeline.GcsvGyroData
+import com.example.pipeline.GcsvParser
 import com.example.pipeline.LogCurve
 import com.example.pipeline.RawGlPipeline
 import com.example.pipeline.RenderSettings
@@ -79,6 +82,8 @@ data class ExportRequest(
     val dcpProfile: DcpProfile? = null,
     val cubeLut: CubeLut3D? = null,
     val lutIntensity: Float = 1.0f,
+    val externalGyroData: GcsvGyroData? = null,
+    val deviceProfile: DeviceProfile? = null,
     val lensCalibration: LensCalibration? = null,
     val bitrateBpsOverride: Int? = null,
 )
@@ -525,27 +530,65 @@ class HevcVideoEncoder(
 
                 GyroflowNativeEngine().use { gyroEngine ->
                     val gyroBackend = gyroEngine.backendName
-                    val useStabilization = request.stabilizationEnabled && container.gyroSampleCount > 0
+                    val hasEmbeddedV6Gyro = container.gyroSampleCount > 0
+                    val externalGcsv = request.externalGyroData
+                    val useStabilization = request.stabilizationEnabled && (hasEmbeddedV6Gyro || externalGcsv != null)
 
                     if (useStabilization) {
-                        val gyroSamples = reader.loadGyroSamples(container.gyroSampleCount)
-                        val accelSamples = if (container.accelSampleCount > 0) {
-                            reader.loadAccelSamples(container.accelSampleCount)
-                        } else {
-                            emptyList()
+                        if (hasEmbeddedV6Gyro) {
+                            // Existing MotionCam v6 embedded gyro workflow (unchanged)
+                            val gyroSamples = reader.loadGyroSamples(container.gyroSampleCount)
+                            val accelSamples = if (container.accelSampleCount > 0) {
+                                reader.loadAccelSamples(container.accelSampleCount)
+                            } else {
+                                emptyList()
+                            }
+                            gyroEngine.configure(
+                                width = container.width,
+                                height = container.height,
+                                fps = fps.toDouble(),
+                                frameCount = totalFrames,
+                                readoutTimeMs = request.readoutTimeMs.toDouble(),
+                                smoothness = request.smoothness.toDouble(),
+                                maxZoomPercent = request.maxZoomPercent.toDouble(),
+                                rowBands = RawGlPipeline.MAX_ROW_BANDS,
+                            )
+                            request.lensCalibration?.let { gyroEngine.setLensCalibration(it) }
+                            gyroEngine.loadImuSamples(gyroSamples, accelSamples)
+                        } else if (externalGcsv != null) {
+                            // Automated fallback path: .gcsv + optional device .json (or safe smartphone default)
+                            val profile = request.deviceProfile ?: DeviceProfile.DEFAULT
+                            val readoutMs = if (!profile.isDefault) {
+                                profile.frameReadoutTimeMs
+                            } else {
+                                externalGcsv.frameReadoutTimeMs ?: profile.frameReadoutTimeMs
+                            }
+                            val lens = request.lensCalibration
+                                ?: profile.toLensCalibration(container.width, container.height)
+
+                            val (alignedGyro, autoSyncOffsetNs) = GcsvParser.alignAndAutoSync(
+                                gcsv = externalGcsv,
+                                frameTimestampsNs = frameTimestamps,
+                                nominalFps = fps,
+                            )
+                            val alignedAccel = GcsvParser.alignAccelToGyroEpoch(
+                                gcsv = externalGcsv,
+                                videoStartNs = baseTsNs,
+                            )
+
+                            gyroEngine.configure(
+                                width = container.width,
+                                height = container.height,
+                                fps = fps.toDouble(),
+                                frameCount = totalFrames,
+                                readoutTimeMs = readoutMs,
+                                smoothness = request.smoothness.toDouble(),
+                                maxZoomPercent = request.maxZoomPercent.toDouble(),
+                                rowBands = RawGlPipeline.MAX_ROW_BANDS,
+                            )
+                            gyroEngine.setLensCalibration(lens)
+                            gyroEngine.loadImuSamples(alignedGyro, alignedAccel, autoSyncOffsetNs)
                         }
-                        gyroEngine.configure(
-                            width = container.width,
-                            height = container.height,
-                            fps = fps.toDouble(),
-                            frameCount = totalFrames,
-                            readoutTimeMs = request.readoutTimeMs.toDouble(),
-                            smoothness = request.smoothness.toDouble(),
-                            maxZoomPercent = request.maxZoomPercent.toDouble(),
-                            rowBands = RawGlPipeline.MAX_ROW_BANDS,
-                        )
-                        request.lensCalibration?.let { gyroEngine.setLensCalibration(it) }
-                        gyroEngine.loadImuSamples(gyroSamples, accelSamples)
                     }
 
                     val audioPayload = if (container.audioChunkCount > 0) {
