@@ -50,14 +50,14 @@ data class FrameWarpData(
  */
 class GyroflowNativeEngine : Closeable {
 
-    private var nativeHandle: Long = nativeCreate()
+    private var nativeHandle: Long = if (NativeEngineLoader.ensureLoaded()) nativeCreate() else 0L
     private var configuredRowBands: Int = DEFAULT_ROW_BANDS
 
     val isGyroflowCoreLinked: Boolean
-        get() = nativeIsGyroflowCoreLinked()
+        get() = NativeEngineLoader.ensureLoaded() && nativeIsGyroflowCoreLinked()
 
     val backendName: String
-        get() = nativeGetBackendName()
+        get() = if (NativeEngineLoader.ensureLoaded()) nativeGetBackendName() else "unavailable"
 
     @Throws(GyroflowException::class)
     fun configure(
@@ -205,6 +205,12 @@ class GyroflowNativeEngine : Closeable {
     }
 
     private fun checkOpen() {
+        if (!NativeEngineLoader.ensureLoaded()) {
+            throw GyroflowException(
+                GyroflowStatus.ENGINE_UNAVAILABLE,
+                NativeEngineLoader.formatUnavailableMessage("Gyroflow Core"),
+            )
+        }
         if (nativeHandle == 0L) {
             throw GyroflowException(GyroflowStatus.INVALID_HANDLE, "GyroflowNativeEngine is closed")
         }
@@ -259,9 +265,5 @@ class GyroflowNativeEngine : Closeable {
 
     companion object {
         const val DEFAULT_ROW_BANDS = 32
-
-        init {
-            System.loadLibrary("rawcine_engine")
-        }
     }
 }

@@ -118,7 +118,7 @@ class McrawNativeReader : Closeable {
         get() = nativeHandle != 0L
 
     val isDecoderLinked: Boolean
-        get() = nativeIsDecoderLinked()
+        get() = NativeEngineLoader.ensureLoaded() && nativeIsDecoderLinked()
 
     @Throws(McrawException::class)
     fun open(
@@ -428,6 +428,12 @@ class McrawNativeReader : Closeable {
     }
 
     private fun ensureHandle() {
+        if (!NativeEngineLoader.ensureLoaded()) {
+            throw McrawException(
+                McrawStatus.ENGINE_NOT_LINKED,
+                NativeEngineLoader.formatUnavailableMessage("McrawNativeReader"),
+            )
+        }
         if (nativeHandle == 0L) {
             nativeHandle = nativeCreate()
             if (nativeHandle == 0L) {
@@ -491,10 +497,6 @@ class McrawNativeReader : Closeable {
                     stageDir.deleteRecursively()
                 }
             }
-        }
-
-        init {
-            System.loadLibrary("rawcine_engine")
         }
     }
 }

@@ -798,7 +798,7 @@ class RawGlPipeline(private val context: Context) : Closeable {
         const val MAX_ROW_BANDS = 32
 
         init {
-            System.loadLibrary("rawcine_engine")
+            com.example.nativebridge.NativeEngineLoader.ensureLoaded()
         }
     }
 }

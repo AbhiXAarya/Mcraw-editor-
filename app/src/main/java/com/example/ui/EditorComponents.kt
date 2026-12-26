@@ -241,9 +241,9 @@ fun FramePreviewCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            } else if (state.previewError != null) {
+            } else if ((state.previewError ?: state.selectedClip?.probeError) != null) {
                 Text(
-                    text = state.previewError,
+                    text = state.previewError ?: state.selectedClip?.probeError.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(16.dp),
@@ -378,7 +378,7 @@ fun GyroSectionCard(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
             ) {
                 Text(
-                    text = stringResource(R.string.desc_gyroflow_core_missing),
+                    text = state.nativeLoadError ?: stringResource(R.string.desc_gyroflow_core_missing),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),

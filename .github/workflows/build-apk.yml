@@ -174,7 +174,7 @@ jobs:
           echo "=== Building latest gyroflow-core C-ABI cdylib for arm64-v8a ===" | tee -a build-gyroflow.log
           (
             cd "${GYROFLOW_FFI_DIR}" && \
-            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libgyroflow_core.so" \
               cargo ndk -t arm64-v8a --platform 24 \
               -o "${GITHUB_WORKSPACE}/app/src/main/jniLibs" \
               build --release
@@ -182,6 +182,7 @@ jobs:
 
           test -s "${JNILIBS_DIR}/libgyroflow_core.so"
           ls -lh "${JNILIBS_DIR}/libgyroflow_core.so" | tee -a build-gyroflow.log
+          "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readobj" --dynamic-table "${JNILIBS_DIR}/libgyroflow_core.so" | grep -E "SONAME|NEEDED" | tee -a build-gyroflow.log || true
           "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only "${JNILIBS_DIR}/libgyroflow_core.so" | grep "gf_engine_" | tee -a build-gyroflow.log
 
       - name: Build Debug APK with Gradle

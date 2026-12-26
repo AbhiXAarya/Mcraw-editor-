@@ -17,6 +17,7 @@ import com.example.nativebridge.GyroflowNativeEngine
 import com.example.nativebridge.McrawContainerInfo
 import com.example.nativebridge.McrawException
 import com.example.nativebridge.McrawNativeReader
+import com.example.nativebridge.NativeEngineLoader
 import com.example.pipeline.CubeLut3D
 import com.example.pipeline.CubeLutParser
 import com.example.pipeline.DcpProfile
@@ -132,6 +133,7 @@ data class MainUiState(
     val encoderCapability: EncoderCapability? = null,
     val isDecoderLinked: Boolean = false,
     val gyroBackendName: String = "unavailable",
+    val nativeLoadError: String? = null,
 ) {
     val hasEmbeddedV6Gyro: Boolean
         get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount > 0
@@ -240,18 +242,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun probeSystemCapabilities() {
         viewModelScope.launch(Dispatchers.IO) {
             val capability = runCatching { HevcVideoEncoder.queryBestHevcEncoder() }.getOrNull()
-            val decoderLinked = runCatching {
-                McrawNativeReader().use { it.isDecoderLinked }
-            }.getOrDefault(false)
-            val gyroBackend = runCatching {
-                GyroflowNativeEngine().use { it.backendName }
-            }.getOrDefault("unavailable")
+            val engineLoaded = NativeEngineLoader.ensureLoaded()
+            val decoderLinked = if (engineLoaded) {
+                runCatching { McrawNativeReader().use { it.isDecoderLinked } }.getOrDefault(false)
+            } else {
+                false
+            }
+            val gyroBackend = if (engineLoaded) {
+                runCatching { GyroflowNativeEngine().use { it.backendName } }.getOrDefault("unavailable")
+            } else {
+                "unavailable"
+            }
 
             _uiState.update {
                 it.copy(
                     encoderCapability = capability,
                     isDecoderLinked = decoderLinked,
                     gyroBackendName = gyroBackend,
+                    nativeLoadError = NativeEngineLoader.loadError,
                     stabilizationEnabled = if (gyroBackend == "gyroflow_core") it.stabilizationEnabled else false,
                 )
             }
@@ -419,6 +427,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             probeError = message,
                         ),
                         isInspectingClip = false,
+                        previewError = message,
                         errorMessage = message,
                     )
                 }

@@ -120,6 +120,7 @@ if(EXISTS "${GYROFLOW_SO}")
     add_library(gyroflow_core SHARED IMPORTED GLOBAL)
     set_target_properties(gyroflow_core PROPERTIES
         IMPORTED_LOCATION "${GYROFLOW_SO}"
+        IMPORTED_SONAME "libgyroflow_core.so"
     )
     target_link_libraries(rawcine_engine PRIVATE gyroflow_core)
     target_compile_definitions(rawcine_engine PRIVATE RAWCINE_HAS_GYROFLOW_CORE=1)

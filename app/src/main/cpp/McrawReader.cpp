@@ -411,8 +411,8 @@ McrawStatus McrawReader::finishOpenLocked(const std::string& sourceLabel) {
         mDupFd = -1;
     }
     setError(
-        "libmotioncam_decoder.a is not linked into this build yet. "
-        "Run scripts/build_native_deps.sh and rebuild to enable .mcraw decoding."
+        "MotionCam decoder (libmotioncam_decoder.a) is not bundled in this preview build. "
+        "Build and install the arm64 APK from GitHub Actions to decode and preview .mcraw clips."
     );
     return McrawStatus::EngineNotLinked;
 #endif
@@ -508,8 +508,8 @@ McrawStatus McrawReader::openPath(const std::string& filePath) {
     }
 #else
     setError(
-        "libmotioncam_decoder.a is not linked into this build yet. "
-        "Run scripts/build_native_deps.sh and rebuild to enable .mcraw decoding."
+        "MotionCam decoder (libmotioncam_decoder.a) is not bundled in this preview build. "
+        "Build and install the arm64 APK from GitHub Actions to decode and preview .mcraw clips."
     );
     return McrawStatus::EngineNotLinked;
 #endif
