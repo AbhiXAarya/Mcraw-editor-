@@ -28,7 +28,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install Ninja and check tools
+      - name: Install build tools
         shell: bash
         run: |
           sudo apt-get update -qq
@@ -37,6 +37,7 @@ jobs:
       - name: Configure Android SDK, NDK, and CMake
         shell: bash
         run: |
+          set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
@@ -47,7 +48,6 @@ jobs:
             ls -la "${SDK_DIR}" || true
             exit 1
           fi
-          echo "Using sdkmanager: ${SDKMANAGER}"
 
           set +o pipefail
           yes | "${SDKMANAGER}" --licenses > /dev/null 2>&1 || true
@@ -58,8 +58,7 @@ jobs:
             "cmake;3.22.1" \
             "ndk;27.2.12479018"
 
-          # Pre-install API 37 platform if available (otherwise Gradle will resolve it)
-          "${SDKMANAGER}" --install "platforms;android-37" || echo "Note: platforms;android-37 not pre-installed via sdkmanager"
+          "${SDKMANAGER}" --install "platforms;android-37" || echo "Note: platforms;android-37 will be resolved by Gradle"
 
           echo "ANDROID_NDK_HOME=${SDK_DIR}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${SDK_DIR}/ndk/27.2.12479018" >> "$GITHUB_ENV"
@@ -68,6 +67,7 @@ jobs:
       - name: Prepare .env and debug.keystore
         shell: bash
         run: |
+          set -euo pipefail
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
@@ -100,10 +100,10 @@ jobs:
           rm -rf "${MOTIONCAM_DIR}"
 
           git clone --depth 1 --recurse-submodules \
-            https://github.com/mirsadm/motioncam-decoder.git "${MOTIONCAM_DIR}"
+            https://github.com/mirsadm/motioncam-decoder.git "${MOTIONCAM_DIR}" 2>&1 | tee build-decoder.log
 
-          echo "=== motioncam-decoder layout ==="
-          find "${MOTIONCAM_DIR}" -maxdepth 3 -not -path '*/.git/*' | sort | head -n 60
+          echo "=== motioncam-decoder layout ===" | tee -a build-decoder.log
+          find "${MOTIONCAM_DIR}" -maxdepth 3 -not -path '*/.git/*' | sort | head -n 80 | tee -a build-decoder.log
 
           cmake -S "${MOTIONCAM_DIR}" -B "${MOTIONCAM_DIR}/build-arm64-v8a" \
             -G Ninja \
@@ -116,18 +116,17 @@ jobs:
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_CXX_FLAGS="-Wno-error" \
             -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_TESTING=OFF
+            -DBUILD_TESTING=OFF 2>&1 | tee -a build-decoder.log
 
           cmake --build "${MOTIONCAM_DIR}/build-arm64-v8a" \
             --target motioncam_decoder \
             --config Release \
-            -j "$(nproc)"
+            -j "$(nproc)" 2>&1 | tee -a build-decoder.log
 
           find "${MOTIONCAM_DIR}/build-arm64-v8a" -maxdepth 4 -name "libmotioncam*.a" \
-            -exec cp -v {} "${PREBUILT_DIR}/" \;
+            -exec cp -v {} "${PREBUILT_DIR}/" \; 2>&1 | tee -a build-decoder.log
 
-          echo "=== Prebuilt decoder archive ==="
-          ls -lh "${PREBUILT_DIR}/"
+          ls -lh "${PREBUILT_DIR}/" | tee -a build-decoder.log
 
       - name: Build Debug APK with Gradle
         shell: bash
@@ -137,8 +136,8 @@ jobs:
           ./gradlew :app:assembleDebug \
             --no-daemon \
             --no-configuration-cache \
-            --stacktrace
-          ls -lh app/build/outputs/apk/debug/*.apk
+            --stacktrace 2>&1 | tee build-gradle.log
+          ls -lh app/build/outputs/apk/debug/*.apk | tee -a build-gradle.log
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -147,3 +146,14 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload Build Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RawCine-build-logs
+          path: |
+            build-decoder.log
+            build-gradle.log
+          if-no-files-found: warn
+          retention-days: 7
