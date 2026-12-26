@@ -80,6 +80,7 @@ data class ExportRequest(
     val temporalDenoiseEnabled: Boolean = false,
     val temporalDenoiseStrength: Float = 0.55f,
     val temporalSharpness: Float = 0.35f,
+    val motionCompensationEnabled: Boolean = true,
     val stabilizationEnabled: Boolean = true,
     val smoothness: Float = 0.5f,
     val readoutTimeMs: Float = 15.0f,
@@ -144,6 +145,28 @@ class HevcVideoEncoder(
 
     private val videoBufferInfo = MediaCodec.BufferInfo()
     private val audioBufferInfo = MediaCodec.BufferInfo()
+
+    private data class PendingSample(
+        val isVideo: Boolean,
+        val data: ByteArray,
+        val info: MediaCodec.BufferInfo,
+    )
+
+    private val pendingSamples = ArrayDeque<PendingSample>()
+    private var videoFramesSubmitted = 0
+    private var videoFramesWritten = 0
+    private var audioPacketsWritten = 0
+    private var lastVideoPtsNs = -1L
+
+    // Incremental audio pump state so AAC track format is ready during video encoding
+    private var audioPayloadState: AudioPayload? = null
+    private var audioBaseTimestampNs = 0L
+    private var audioSampleCursor = 0
+    private var audioChunkIdx = 0
+    private var audioChunkCursor = 0
+    private var audioEosQueued = false
+    private var lastAudioPtsUs = -1L
+    private var audioScratch: ByteBuffer? = null
 
     var encoderName: String = ""
         private set
@@ -247,132 +270,273 @@ class HevcVideoEncoder(
     }
 
     /**
-     * Submits the frame currently rendered into [eglSurface] with an exact presentation timestamp.
+     * Submits the frame currently rendered into [eglSurface] with an exact presentation timestamp,
+     * keeping the AAC audio track interleaved so [muxer] starts as soon as both formats emit.
      */
     fun submitRenderedFrame(ptsNs: Long) {
         val egl = checkNotNull(eglSurface) { "Encoder not started" }
+        val safePtsNs = if (lastVideoPtsNs < 0L) {
+            max(0L, ptsNs)
+        } else {
+            max(ptsNs, lastVideoPtsNs + 1_000L)
+        }
+        lastVideoPtsNs = safePtsNs
+
+        if (hasAudioTrack && !audioEosQueued) {
+            // Keep audio slightly ahead of video so the muxer receives both track formats right away.
+            pumpAudioUpTo(safePtsNs + AUDIO_LEAD_NS)
+        }
         drainVideo(endOfStream = false)
-        egl.setPresentationTimeNs(ptsNs)
+        egl.setPresentationTimeNs(safePtsNs)
         egl.swapBuffers()
+        videoFramesSubmitted++
+        drainVideo(endOfStream = false)
     }
 
     /**
-     * Encodes and muxes extracted 16-bit interleaved PCM audio synchronized to [baseTimestampNs].
+     * Prepares incremental PCM -> AAC encoding synchronized to [baseTimestampNs] and primes
+     * the initial audio window so [audioTrackIndex] becomes available at the start of export.
      */
-    fun encodeAudioPayload(audio: AudioPayload, baseTimestampNs: Long) {
-        val aac = audioCodec ?: return
-        if (audio.interleavedPcm.isEmpty() || audio.channels <= 0 || audio.sampleRateHz <= 0) {
+    fun prepareAudioStream(audio: AudioPayload, baseTimestampNs: Long) {
+        if (audioCodec == null || audio.interleavedPcm.isEmpty() || audio.channels <= 0 || audio.sampleRateHz <= 0) {
             return
         }
+        audioPayloadState = audio
+        audioBaseTimestampNs = baseTimestampNs
+        audioSampleCursor = 0
+        audioChunkIdx = 0
+        audioChunkCursor = 0
+        audioEosQueued = false
+        lastAudioPtsUs = -1L
+        audioScratch = ByteBuffer.allocate(4096 * audio.channels * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+        // Prime initial audio chunk(s) before frame 0 so INFO_OUTPUT_FORMAT_CHANGED fires early,
+        // even if the first audio chunk starts slightly after video frame 0.
+        val firstAudioPtsNs = currentAudioSamplePtsNs(audio, baseTimestampNs)
+        pumpAudioUpTo(max(AUDIO_LEAD_NS, firstAudioPtsNs + AUDIO_LEAD_NS))
+    }
+
+    /**
+     * Feeds interleaved PCM samples whose presentation time is <= [targetRelPtsNs] into AAC codec.
+     */
+    fun pumpAudioUpTo(targetRelPtsNs: Long) {
+        val aac = audioCodec ?: return
+        val audio = audioPayloadState ?: return
+        if (audioEosQueued) return
 
         val pcm = audio.interleavedPcm
         val channels = audio.channels
         val sampleRate = audio.sampleRateHz
-        var sampleCursor = 0
-        var chunkIdx = 0
-        var chunkCursor = 0
+        val byteScratch = audioScratch ?: return
 
-        val maxChunkBytes = 4096 * channels * 2
-        val byteScratch = ByteBuffer.allocate(maxChunkBytes).order(ByteOrder.LITTLE_ENDIAN)
+        while (audioSampleCursor < pcm.size) {
+            val nextPtsNs = currentAudioSamplePtsNs(audio, audioBaseTimestampNs)
+            if (nextPtsNs > targetRelPtsNs) break
 
-        while (sampleCursor < pcm.size) {
+            val inIdx = aac.dequeueInputBuffer(0L)
+            if (inIdx < 0) {
+                drainAudio(endOfStream = false)
+                break
+            }
+            val inputBuf = aac.getInputBuffer(inIdx) ?: break
+            inputBuf.clear()
+
+            val rawPtsUs = max(0L, nextPtsNs / 1_000L)
+            val ptsUs = if (lastAudioPtsUs < 0L) rawPtsUs else max(rawPtsUs, lastAudioPtsUs + 1L)
+            lastAudioPtsUs = ptsUs
+
+            val maxSamplesByBuffer = inputBuf.remaining() / 2
+            val remainingInChunk = if (audioChunkIdx < audio.chunkSampleCounts.size &&
+                audio.chunkSampleCounts[audioChunkIdx] > audioChunkCursor
+            ) {
+                audio.chunkSampleCounts[audioChunkIdx] - audioChunkCursor
+            } else {
+                pcm.size - audioSampleCursor
+            }
+            val countToWrite = minOf(
+                maxSamplesByBuffer,
+                remainingInChunk,
+                pcm.size - audioSampleCursor,
+                byteScratch.capacity() / 2,
+            )
+            if (countToWrite <= 0) break
+
+            byteScratch.clear()
+            for (i in 0 until countToWrite) {
+                byteScratch.putShort(pcm[audioSampleCursor + i])
+            }
+            byteScratch.flip()
+            inputBuf.put(byteScratch)
+
+            aac.queueInputBuffer(inIdx, 0, countToWrite * 2, ptsUs, 0)
+            audioSampleCursor += countToWrite
+            audioChunkCursor += countToWrite
+
+            if (audioChunkIdx < audio.chunkSampleCounts.size &&
+                audioChunkCursor >= audio.chunkSampleCounts[audioChunkIdx]
+            ) {
+                audioChunkIdx++
+                audioChunkCursor = 0
+            }
+
+            drainAudio(endOfStream = false)
+        }
+        drainAudio(endOfStream = false)
+    }
+
+    /**
+     * Flushes any remaining PCM audio, queues AAC EOS, and drains remaining compressed AAC packets.
+     */
+    fun finishAudioStream() {
+        val aac = audioCodec ?: return
+        val audio = audioPayloadState ?: return
+        if (audioEosQueued) return
+
+        val pcm = audio.interleavedPcm
+        val channels = audio.channels
+        val sampleRate = audio.sampleRateHz
+        val byteScratch = audioScratch ?: ByteBuffer.allocate(4096 * channels * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+        while (audioSampleCursor < pcm.size) {
             val inIdx = aac.dequeueInputBuffer(TIMEOUT_US)
             if (inIdx >= 0) {
                 val inputBuf = aac.getInputBuffer(inIdx) ?: continue
                 inputBuf.clear()
 
-                val chunkStartNs = if (chunkIdx < audio.chunkTimestampsNs.size) {
-                    audio.chunkTimestampsNs[chunkIdx]
-                } else {
-                    baseTimestampNs
-                }
-                val samplesPerFrame = channels
-                val framesOffsetInChunk = chunkCursor / samplesPerFrame
-                val extraNs = (framesOffsetInChunk.toLong() * 1_000_000_000L) / sampleRate
-                val ptsUs = max(0L, (chunkStartNs + extraNs - baseTimestampNs) / 1_000L)
+                val rawPtsUs = max(0L, currentAudioSamplePtsNs(audio, audioBaseTimestampNs) / 1_000L)
+                val ptsUs = if (lastAudioPtsUs < 0L) rawPtsUs else max(rawPtsUs, lastAudioPtsUs + 1L)
+                lastAudioPtsUs = ptsUs
 
-                val maxSamplesByBuffer = (inputBuf.remaining() / 2)
-                val remainingInChunk = if (chunkIdx < audio.chunkSampleCounts.size) {
-                    audio.chunkSampleCounts[chunkIdx] - chunkCursor
+                val maxSamplesByBuffer = inputBuf.remaining() / 2
+                val remainingInChunk = if (audioChunkIdx < audio.chunkSampleCounts.size &&
+                    audio.chunkSampleCounts[audioChunkIdx] > audioChunkCursor
+                ) {
+                    audio.chunkSampleCounts[audioChunkIdx] - audioChunkCursor
                 } else {
-                    pcm.size - sampleCursor
+                    pcm.size - audioSampleCursor
                 }
                 val countToWrite = minOf(
                     maxSamplesByBuffer,
                     remainingInChunk,
-                    pcm.size - sampleCursor,
+                    pcm.size - audioSampleCursor,
                     byteScratch.capacity() / 2,
                 )
+                if (countToWrite <= 0) break
 
                 byteScratch.clear()
                 for (i in 0 until countToWrite) {
-                    byteScratch.putShort(pcm[sampleCursor + i])
+                    byteScratch.putShort(pcm[audioSampleCursor + i])
                 }
                 byteScratch.flip()
                 inputBuf.put(byteScratch)
 
                 aac.queueInputBuffer(inIdx, 0, countToWrite * 2, ptsUs, 0)
-                sampleCursor += countToWrite
-                chunkCursor += countToWrite
+                audioSampleCursor += countToWrite
+                audioChunkCursor += countToWrite
 
-                if (chunkIdx < audio.chunkSampleCounts.size && chunkCursor >= audio.chunkSampleCounts[chunkIdx]) {
-                    chunkIdx++
-                    chunkCursor = 0
+                if (audioChunkIdx < audio.chunkSampleCounts.size &&
+                    audioChunkCursor >= audio.chunkSampleCounts[audioChunkIdx]
+                ) {
+                    audioChunkIdx++
+                    audioChunkCursor = 0
                 }
             }
             drainAudio(endOfStream = false)
         }
 
-        // Signal audio EOS
-        val eosIdx = aac.dequeueInputBuffer(TIMEOUT_US)
-        if (eosIdx >= 0) {
-            val totalFrames = pcm.size / channels
-            val eosPtsUs = (totalFrames.toLong() * 1_000_000L) / sampleRate
-            aac.queueInputBuffer(eosIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+        // Signal audio EOS (bounded retries so a stalled codec cannot hang)
+        val totalFrames = pcm.size / channels
+        val computedEosPtsUs = (totalFrames.toLong() * 1_000_000L) / sampleRate
+        val eosPtsUs = if (lastAudioPtsUs < 0L) computedEosPtsUs else max(computedEosPtsUs, lastAudioPtsUs + 1L)
+        for (attempt in 0 until MAX_EOS_INPUT_RETRIES) {
+            val eosIdx = aac.dequeueInputBuffer(TIMEOUT_US)
+            if (eosIdx >= 0) {
+                aac.queueInputBuffer(eosIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                audioEosQueued = true
+                break
+            }
+            drainAudio(endOfStream = false)
         }
         drainAudio(endOfStream = true)
     }
 
     /**
-     * Signals EOS on the video input surface and drains remaining compressed HEVC packets.
+     * Convenience wrapper to encode an entire [AudioPayload] in one call.
+     */
+    fun encodeAudioPayload(audio: AudioPayload, baseTimestampNs: Long) {
+        prepareAudioStream(audio, baseTimestampNs)
+        finishAudioStream()
+    }
+
+    private fun currentAudioSamplePtsNs(audio: AudioPayload, baseTimestampNs: Long): Long {
+        val chunkStartNs = if (audioChunkIdx < audio.chunkTimestampsNs.size) {
+            audio.chunkTimestampsNs[audioChunkIdx]
+        } else {
+            val fallbackFrames = audioSampleCursor / audio.channels
+            baseTimestampNs + (fallbackFrames.toLong() * 1_000_000_000L) / audio.sampleRateHz
+        }
+        val framesOffsetInChunk = audioChunkCursor / audio.channels
+        val extraNs = (framesOffsetInChunk.toLong() * 1_000_000_000L) / audio.sampleRateHz
+        return max(0L, chunkStartNs + extraNs - baseTimestampNs)
+    }
+
+    /**
+     * Signals EOS on the video input surface, drains remaining compressed HEVC packets,
+     * validates video output exists, and finalizes the MP4 container.
      */
     fun finish() {
+        if (hasAudioTrack && !audioEosQueued) {
+            if (audioPayloadState != null) {
+                finishAudioStream()
+            } else {
+                drainAudio(endOfStream = true)
+            }
+        }
         videoCodec?.signalEndOfInputStream()
         drainVideo(endOfStream = true)
-        if (hasAudioTrack && audioTrackIndex < 0) {
-            drainAudio(endOfStream = true)
+
+        if (!muxerStarted) {
+            tryStartMuxer()
         }
         if (muxerStarted) {
+            flushPendingSamples()
             muxer?.stop()
             muxerStarted = false
+        }
+
+        check(videoFramesWritten > 0) {
+            "HEVC encoder produced 0 video frames (encoder=$encoderName, 10bit=$is10BitMain10, " +
+                "egl10bit=$isEgl10Bit, submitted=$videoFramesSubmitted, " +
+                "videoTrack=$videoTrackIndex, audioTrack=$audioTrackIndex, audioWritten=$audioPacketsWritten)"
         }
     }
 
     private fun drainVideo(endOfStream: Boolean) {
         val codec = videoCodec ?: return
         val timeout = if (endOfStream) TIMEOUT_US else 0L
+        var emptyTries = 0
 
         while (true) {
             val status = codec.dequeueOutputBuffer(videoBufferInfo, timeout)
             when {
                 status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (!endOfStream) break
+                    emptyTries++
+                    if (emptyTries >= MAX_EOS_DRAIN_RETRIES) break
                 }
                 status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    emptyTries = 0
                     if (videoTrackIndex < 0) {
                         videoTrackIndex = muxer!!.addTrack(codec.outputFormat)
                         tryStartMuxer()
                     }
                 }
                 status >= 0 -> {
+                    emptyTries = 0
                     val outBuf = codec.getOutputBuffer(status)
-                    if (outBuf != null && videoBufferInfo.size > 0 &&
-                        (videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
-                        muxerStarted
-                    ) {
-                        outBuf.position(videoBufferInfo.offset)
-                        outBuf.limit(videoBufferInfo.offset + videoBufferInfo.size)
-                        muxer?.writeSampleData(videoTrackIndex, outBuf, videoBufferInfo)
+                    val isCodecConfig = (videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (outBuf != null && videoBufferInfo.size > 0 && !isCodecConfig) {
+                        writeOrQueueSample(isVideo = true, buffer = outBuf, info = videoBufferInfo)
                     }
                     codec.releaseOutputBuffer(status, false)
                     if ((videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -386,34 +550,72 @@ class HevcVideoEncoder(
     private fun drainAudio(endOfStream: Boolean) {
         val codec = audioCodec ?: return
         val timeout = if (endOfStream) TIMEOUT_US else 0L
+        var emptyTries = 0
 
         while (true) {
             val status = codec.dequeueOutputBuffer(audioBufferInfo, timeout)
             when {
                 status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (!endOfStream) break
+                    emptyTries++
+                    if (emptyTries >= MAX_EOS_DRAIN_RETRIES) break
                 }
                 status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    emptyTries = 0
                     if (audioTrackIndex < 0) {
                         audioTrackIndex = muxer!!.addTrack(codec.outputFormat)
                         tryStartMuxer()
                     }
                 }
                 status >= 0 -> {
+                    emptyTries = 0
                     val outBuf = codec.getOutputBuffer(status)
-                    if (outBuf != null && audioBufferInfo.size > 0 &&
-                        (audioBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
-                        muxerStarted
-                    ) {
-                        outBuf.position(audioBufferInfo.offset)
-                        outBuf.limit(audioBufferInfo.offset + audioBufferInfo.size)
-                        muxer?.writeSampleData(audioTrackIndex, outBuf, audioBufferInfo)
+                    val isCodecConfig = (audioBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (outBuf != null && audioBufferInfo.size > 0 && !isCodecConfig) {
+                        writeOrQueueSample(isVideo = false, buffer = outBuf, info = audioBufferInfo)
                     }
                     codec.releaseOutputBuffer(status, false)
                     if ((audioBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         break
                     }
                 }
+            }
+        }
+    }
+
+    private fun writeOrQueueSample(
+        isVideo: Boolean,
+        buffer: ByteBuffer,
+        info: MediaCodec.BufferInfo,
+    ) {
+        buffer.position(info.offset)
+        buffer.limit(info.offset + info.size)
+
+        if (muxerStarted) {
+            val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
+            if (trackIdx >= 0) {
+                muxer?.writeSampleData(trackIdx, buffer, info)
+                if (isVideo) videoFramesWritten++ else audioPacketsWritten++
+            }
+        } else {
+            val copy = ByteArray(info.size)
+            buffer.get(copy)
+            val infoCopy = MediaCodec.BufferInfo().apply {
+                set(0, info.size, info.presentationTimeUs, info.flags)
+            }
+            pendingSamples.addLast(PendingSample(isVideo = isVideo, data = copy, info = infoCopy))
+        }
+    }
+
+    private fun flushPendingSamples() {
+        if (!muxerStarted) return
+        val m = muxer ?: return
+        while (pendingSamples.isNotEmpty()) {
+            val sample = pendingSamples.removeFirst()
+            val trackIdx = if (sample.isVideo) videoTrackIndex else audioTrackIndex
+            if (trackIdx >= 0) {
+                m.writeSampleData(trackIdx, ByteBuffer.wrap(sample.data), sample.info)
+                if (sample.isVideo) videoFramesWritten++ else audioPacketsWritten++
             }
         }
     }
@@ -425,6 +627,7 @@ class HevcVideoEncoder(
         if (videoReady && audioReady) {
             muxer?.start()
             muxerStarted = true
+            flushPendingSamples()
         }
     }
 
@@ -453,6 +656,9 @@ class HevcVideoEncoder(
 
     companion object {
         private const val TIMEOUT_US = 10_000L
+        private const val AUDIO_LEAD_NS = 250_000_000L
+        private const val MAX_EOS_INPUT_RETRIES = 100
+        private const val MAX_EOS_DRAIN_RETRIES = 200
 
         fun recommendBitrateBps(width: Int, height: Int, fps: Float): Int {
             // Cinema-grade 10-bit HEVC target (~0.18 bits/pixel/frame, clamped 15..160 Mbps)
@@ -603,6 +809,7 @@ class HevcVideoEncoder(
                         null
                     }
                     val hasAudio = audioPayload != null &&
+                        audioPayload.interleavedPcm.isNotEmpty() &&
                         audioPayload.channels in 1..2 &&
                         audioPayload.sampleRateHz > 0
 
@@ -626,6 +833,9 @@ class HevcVideoEncoder(
                         ?: recommendBitrateBps(container.width, container.height, fps)
 
                     outPfd.use { pfd ->
+                        if (tempFallbackFile == null) {
+                            runCatching { android.system.Os.ftruncate(pfd.fileDescriptor, 0L) }
+                        }
                         HevcVideoEncoder(
                             width = container.width,
                             height = container.height,
@@ -638,6 +848,9 @@ class HevcVideoEncoder(
                             audioChannels = if (hasAudio) audioPayload!!.channels else 0,
                         ).use { encoder ->
                             encoder.start()
+                            if (hasAudio && audioPayload != null) {
+                                encoder.prepareAudioStream(audioPayload, baseTsNs)
+                            }
                             val alignedW = container.width and 1.inv()
                             val alignedH = container.height and 1.inv()
 
@@ -654,6 +867,7 @@ class HevcVideoEncoder(
                                 temporalDenoiseEnabled = request.temporalDenoiseEnabled,
                                 temporalDenoiseStrength = request.temporalDenoiseStrength,
                                 temporalSharpness = request.temporalSharpness,
+                                motionCompensationEnabled = request.motionCompensationEnabled,
                                 exposureOffsetEv = request.exposureOffsetEv,
                                 dcpProfile = request.dcpProfile,
                                 cubeLut = request.cubeLut,
@@ -761,7 +975,7 @@ class HevcVideoEncoder(
                                         encoderName = encoder.encoderName,
                                     )
                                 )
-                                encoder.encodeAudioPayload(audioPayload, baseTsNs)
+                                encoder.finishAudioStream()
                             }
 
                             onProgress(

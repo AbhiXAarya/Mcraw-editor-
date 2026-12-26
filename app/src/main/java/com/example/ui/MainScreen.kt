@@ -218,6 +218,7 @@ fun MainScreen(
                         onTemporalToggle = viewModel::setTemporalDenoiseEnabled,
                         onTemporalStrength = viewModel::setTemporalDenoiseStrength,
                         onTemporalSharpness = viewModel::setTemporalSharpness,
+                        onMotionCompensationToggle = viewModel::setMotionCompensationEnabled,
                         onSelectGamut = viewModel::selectGamut,
                         onSelectCurve = viewModel::selectLogCurve,
                         onHighlightToggle = viewModel::setHighlightRecoveryEnabled,
@@ -272,6 +273,7 @@ private fun EditorScreen(
     onTemporalToggle: (Boolean) -> Unit,
     onTemporalStrength: (Float) -> Unit,
     onTemporalSharpness: (Float) -> Unit,
+    onMotionCompensationToggle: (Boolean) -> Unit,
     onSelectGamut: (TargetGamut) -> Unit,
     onSelectCurve: (LogCurve) -> Unit,
     onHighlightToggle: (Boolean) -> Unit,
@@ -411,6 +413,7 @@ private fun EditorScreen(
                 onTemporalToggle = onTemporalToggle,
                 onTemporalStrength = onTemporalStrength,
                 onTemporalSharpness = onTemporalSharpness,
+                onMotionCompensationToggle = onMotionCompensationToggle,
                 onSliderCommit = onRefreshPreview,
             )
 

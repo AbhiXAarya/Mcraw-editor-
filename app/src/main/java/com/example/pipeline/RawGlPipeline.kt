@@ -32,6 +32,8 @@ data class RenderSettings(
      *   0.67..1.00 -> 2 frames (1 prev + current, sharpest with more noise)
      */
     val temporalSharpness: Float = 0.35f,
+    /** Enables coarse-to-fine patch block-matching optical flow for moving subjects & pans. */
+    val motionCompensationEnabled: Boolean = true,
     val exposureOffsetEv: Float = 0f,
     val dcpProfile: DcpProfile? = null,
     val cubeLut: CubeLut3D? = null,
@@ -119,10 +121,13 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var uWarpChromaDenoiseStrength = -1
     private var uWarpNoiseSigmaLuma = -1
     private var uWarpNoiseSigmaChroma = -1
+    private var uWarpNoiseShotA = -1
+    private var uWarpNoiseReadVarB = -1
     private var uWarpTemporalEnabled = -1
     private var uWarpTemporalPrevCount = -1
     private var uWarpTemporalStrength = -1
     private var uWarpTemporalSharpness = -1
+    private var uWarpMotionCompensationEnabled = -1
     private var uWarpPrevFrame0 = -1
     private var uWarpPrevFrame1 = -1
     private var uWarpPrevFrame2 = -1
@@ -253,7 +258,14 @@ class RawGlPipeline(private val context: Context) : Closeable {
             GLES32.glUniform4f(uWarpDistortion, 0f, 0f, 0f, 0f)
         }
 
-        val noiseSigmas = ColorScience.estimateNoiseSigmas(frameInfo.noiseProfile, frameInfo.iso)
+        val exposureScale = ColorScience.pow2Ev(
+            frameInfo.baselineExposureEv + settings.exposureOffsetEv
+        )
+        val noiseSigmas = ColorScience.estimateNoiseSigmas(
+            noiseProfile = frameInfo.noiseProfile,
+            iso = frameInfo.iso,
+            exposureScale = exposureScale,
+        )
         val lumaStrength = if (settings.lumaDenoiseEnabled) settings.lumaDenoiseStrength.coerceIn(0f, 1f) else 0f
         val chromaStrength = if (settings.chromaDenoiseEnabled) settings.chromaDenoiseStrength.coerceIn(0f, 1f) else 0f
         val allowedPrev = settings.activeTemporalPrevFrames
@@ -268,11 +280,17 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glUniform1f(uWarpChromaDenoiseStrength, chromaStrength)
         GLES32.glUniform1f(uWarpNoiseSigmaLuma, noiseSigmas.lumaSigma)
         GLES32.glUniform1f(uWarpNoiseSigmaChroma, noiseSigmas.chromaSigma)
+        GLES32.glUniform1f(uWarpNoiseShotA, noiseSigmas.shotSlopeA)
+        GLES32.glUniform1f(uWarpNoiseReadVarB, noiseSigmas.readVarB)
 
         GLES32.glUniform1i(uWarpTemporalEnabled, if (effectivePrevCount > 0) 1 else 0)
         GLES32.glUniform1i(uWarpTemporalPrevCount, effectivePrevCount)
         GLES32.glUniform1f(uWarpTemporalStrength, settings.temporalDenoiseStrength.coerceIn(0f, 1f))
         GLES32.glUniform1f(uWarpTemporalSharpness, settings.temporalSharpness.coerceIn(0f, 1f))
+        GLES32.glUniform1i(
+            uWarpMotionCompensationEnabled,
+            if (settings.motionCompensationEnabled) 1 else 0,
+        )
 
         // Bind previous linear RGBA16F frames onto units 2, 3, 4
         val prevUniforms = intArrayOf(uWarpPrevFrame0, uWarpPrevFrame1, uWarpPrevFrame2)
@@ -589,10 +607,13 @@ class RawGlPipeline(private val context: Context) : Closeable {
         uWarpChromaDenoiseStrength = GLES32.glGetUniformLocation(warpProgram, "uChromaDenoiseStrength")
         uWarpNoiseSigmaLuma = GLES32.glGetUniformLocation(warpProgram, "uNoiseSigmaLuma")
         uWarpNoiseSigmaChroma = GLES32.glGetUniformLocation(warpProgram, "uNoiseSigmaChroma")
+        uWarpNoiseShotA = GLES32.glGetUniformLocation(warpProgram, "uNoiseShotA")
+        uWarpNoiseReadVarB = GLES32.glGetUniformLocation(warpProgram, "uNoiseReadVarB")
         uWarpTemporalEnabled = GLES32.glGetUniformLocation(warpProgram, "uTemporalEnabled")
         uWarpTemporalPrevCount = GLES32.glGetUniformLocation(warpProgram, "uTemporalPrevCount")
         uWarpTemporalStrength = GLES32.glGetUniformLocation(warpProgram, "uTemporalStrength")
         uWarpTemporalSharpness = GLES32.glGetUniformLocation(warpProgram, "uTemporalSharpness")
+        uWarpMotionCompensationEnabled = GLES32.glGetUniformLocation(warpProgram, "uMotionCompensationEnabled")
         uWarpPrevFrame0 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame0")
         uWarpPrevFrame1 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame1")
         uWarpPrevFrame2 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame2")

@@ -84,6 +84,7 @@ data class MainUiState(
     val temporalDenoiseEnabled: Boolean = false,
     val temporalDenoiseStrength: Float = 0.55f,
     val temporalSharpness: Float = 0.35f,
+    val motionCompensationEnabled: Boolean = true,
     // Gyro stabilization
     val stabilizationEnabled: Boolean = true,
     val smoothness: Float = 0.55f,
@@ -365,6 +366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             temporalDenoiseEnabled = snapshot.temporalDenoiseEnabled,
             temporalDenoiseStrength = snapshot.temporalDenoiseStrength,
             temporalSharpness = snapshot.temporalSharpness,
+            motionCompensationEnabled = snapshot.motionCompensationEnabled,
             dcpProfile = snapshot.dcpProfile,
             cubeLut = snapshot.cubeLut,
             lutIntensity = snapshot.lutIntensity,
@@ -462,6 +464,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setTemporalSharpness(value: Float) {
         _uiState.update { it.copy(temporalSharpness = value.coerceIn(0f, 1f)) }
+    }
+
+    fun setMotionCompensationEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(motionCompensationEnabled = enabled) }
+        refreshPreview()
     }
 
     // -----------------------------------------------------------------------
@@ -698,6 +705,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             temporalDenoiseEnabled = snapshot.temporalDenoiseEnabled,
             temporalDenoiseStrength = snapshot.temporalDenoiseStrength,
             temporalSharpness = snapshot.temporalSharpness,
+            motionCompensationEnabled = snapshot.motionCompensationEnabled,
             stabilizationEnabled = snapshot.stabilizationEnabled,
             smoothness = snapshot.smoothness,
             dcpProfile = snapshot.dcpProfile,

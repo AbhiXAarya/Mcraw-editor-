@@ -61,6 +61,10 @@ enum class LogCurve(
 data class NoiseSigmas(
     val lumaSigma: Float,
     val chromaSigma: Float,
+    /** Exposure-scaled Poisson shot-noise slope `a` in linear working space: sigma^2(Y) = a*Y + b. */
+    val shotSlopeA: Float = 0.0005f,
+    /** Exposure-scaled Gaussian read-noise variance floor `b` in linear working space. */
+    val readVarB: Float = 0.00004f,
 )
 
 object ColorScience {
@@ -88,25 +92,41 @@ object ColorScience {
     }
 
     /**
-     * Converts a DNG NoiseProfile [scale, offset] + ISO value into linear-space
-     * bilateral luma and chroma sigma values for `stabilize_warp.frag`.
+     * Converts a DNG NoiseProfile [scale(a), offset(b)] + ISO + linear exposure scale (k)
+     * into exact linear-space Poisson-Gaussian noise parameters:
+     *   sigma^2(Y_scaled) = (a * k) * Y_scaled + (b * k^2)
+     * matching MotionCam/DNG physics-based shadow & highlight noise modeling.
      */
-    fun estimateNoiseSigmas(noiseProfile: FloatArray, iso: Int): NoiseSigmas {
-        val scale = noiseProfile.getOrElse(0) { 0f }.coerceAtLeast(0f)
-        val offset = noiseProfile.getOrElse(1) { 0f }.coerceAtLeast(0f)
+    fun estimateNoiseSigmas(
+        noiseProfile: FloatArray,
+        iso: Int,
+        exposureScale: Float = 1f,
+    ): NoiseSigmas {
+        val rawA = noiseProfile.getOrElse(0) { 0f }.coerceAtLeast(0f)
+        val rawB = noiseProfile.getOrElse(1) { 0f }.coerceAtLeast(0f)
+        val k = exposureScale.coerceIn(0.05f, 32f)
 
-        val lumaBase = if (scale > 1e-6f || offset > 1e-7f) {
-            sqrt(scale + offset).coerceIn(0.008f, 0.14f)
+        val (shotA, readB) = if (rawA > 1e-8f || rawB > 1e-9f) {
+            val scaledA = (rawA * k).coerceIn(1e-7f, 0.05f)
+            val scaledB = (rawB * k * k).coerceIn(1e-8f, 0.02f)
+            scaledA to scaledB
         } else {
-            // Physics-based ISO scaling when sensor NoiseProfile tag is absent
-            val isoFactor = (iso.coerceIn(50, 12800) / 800f)
-            (0.022f * sqrt(isoFactor)).coerceIn(0.010f, 0.12f)
+            // Physics-based ISO scaling fallback when sensor NoiseProfile tag is absent
+            val isoFactor = iso.coerceIn(50, 12800) / 800f
+            val baseA = (0.00045f * isoFactor * k).coerceIn(1e-6f, 0.04f)
+            val baseB = (0.00004f * isoFactor * isoFactor * k * k).coerceIn(1e-7f, 0.015f)
+            baseA to baseB
         }
 
-        // Chroma noise is visibly more objectionable in log-encoded footage -> slightly wider sigma
+        // Reference std near mid-grey (Y = 0.18) for compatibility with scalar bilateral fallbacks
+        val lumaMid = sqrt(shotA * 0.18f + readB).coerceIn(0.004f, 0.14f)
+
+        // Chroma noise is visibly more objectionable in log-encoded footage -> wider sigma
         return NoiseSigmas(
-            lumaSigma = lumaBase,
-            chromaSigma = (lumaBase * 1.65f).coerceIn(0.015f, 0.22f),
+            lumaSigma = lumaMid,
+            chromaSigma = (lumaMid * 1.85f).coerceIn(0.010f, 0.24f),
+            shotSlopeA = shotA,
+            readVarB = readB,
         )
     }
 

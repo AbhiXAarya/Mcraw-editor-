@@ -493,6 +493,7 @@ fun AdvancedDenoiseCard(
     onTemporalToggle: (Boolean) -> Unit,
     onTemporalStrength: (Float) -> Unit,
     onTemporalSharpness: (Float) -> Unit,
+    onMotionCompensationToggle: (Boolean) -> Unit,
     onSliderCommit: () -> Unit,
 ) {
     StudioCard(
@@ -645,6 +646,45 @@ fun AdvancedDenoiseCard(
                                         inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     ),
                                 )
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.label_motion_compensation),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.desc_motion_compensation),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.motionCompensationEnabled,
+                                        onCheckedChange = onMotionCompensationToggle,
+                                        modifier = Modifier.testTag("motion_compensation_switch"),
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = MaterialTheme.colorScheme.onSecondary,
+                                            checkedTrackColor = MaterialTheme.colorScheme.secondary,
+                                            uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            uncheckedBorderColor = MaterialTheme.colorScheme.outline,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }

@@ -20,18 +20,21 @@ uniform vec2 uFocalLength;      // fx, fy (pixels)
 uniform vec2 uPrincipalPoint;   // cx, cy (pixels)
 uniform vec4 uDistortion;       // k1, k2, k3, k4
 
-// Advanced Noise Reduction Engine (independent linear-space YCbCr + Temporal NR)
+// Advanced Noise Reduction Engine (Poisson-Gaussian sensor model + Optical Flow + Spatial NR)
 uniform int uDenoiseEnabled;
-uniform float uLumaDenoiseStrength;     // 0.0 .. 1.0 (spatial Y bilateral)
-uniform float uChromaDenoiseStrength;   // 0.0 .. 1.0 (spatial Cb/Cr bilateral)
-uniform float uNoiseSigmaLuma;          // Derived from DNG NoiseProfile & ISO
+uniform float uLumaDenoiseStrength;     // 0.0 .. 1.0 (adaptive edge-preserving Y NR)
+uniform float uChromaDenoiseStrength;   // 0.0 .. 1.0 (wide luma-guided Cb/Cr cross-bilateral)
+uniform float uNoiseSigmaLuma;          // Mid-grey fallback sigma
 uniform float uNoiseSigmaChroma;
+uniform float uNoiseShotA;              // Exposure-scaled Poisson shot-noise slope `a`
+uniform float uNoiseReadVarB;           // Exposure-scaled Gaussian read-noise variance `b`
 
-// Multi-frame Temporal NR (up to 3 previous linear RGBA16F frames = 4-frame window)
+// Multi-frame Motion-Compensated Temporal NR (up to 3 previous RGBA16F frames = 4-frame window)
 uniform int uTemporalEnabled;
 uniform int uTemporalPrevCount;         // 0..3 valid previous frames allowed by sharpness
 uniform float uTemporalStrength;        // 0.0 .. 1.0 blend strength
 uniform float uTemporalSharpness;       // 0.0 (max clean / 4 frames) .. 1.0 (sharpest / 2 frames)
+uniform int uMotionCompensationEnabled; // 1 = patch block-matching optical flow, 0 = static alignment
 uniform sampler2D uPrevFrame0;          // t - 1
 uniform sampler2D uPrevFrame1;          // t - 2
 uniform sampler2D uPrevFrame2;          // t - 3
@@ -167,57 +170,203 @@ vec3 ycbcrToRgb(vec3 ycc) {
     return max(vec3(r, g, b), vec3(0.0));
 }
 
+float lumaOf(vec3 rgb) {
+    return dot(rgb, vec3(0.2627, 0.6780, 0.0593));
+}
+
+// Exact DNG Poisson-Gaussian expected noise variance in exposure-scaled linear space:
+//   sigma^2(Y) = a * max(Y, 0) + b
+float sensorNoiseVar(float y) {
+    return max(uNoiseShotA * max(y, 0.0) + uNoiseReadVarB, 1e-6);
+}
+
 // ---------------------------------------------------------------------------
-// Motion-aware Multi-Frame Temporal Noise Reduction (linear light)
+// Top-notch Variance-Normalized Patch Motion Detection & Optical Flow
+// Uses a 5-tap cross patch normalized by the exact Poisson-Gaussian sensor noise
+// variance so single-pixel shot noise cancels out, plus fast early-exit on static
+// regions and sub-pixel parabolic refinement along X/Y.
+// ---------------------------------------------------------------------------
+float patchCost(
+    sampler2D prevTex,
+    vec2 curUv,
+    vec2 prevUv,
+    vec2 texel,
+    float curC, float curL, float curR, float curU, float curD,
+    float invNoiseVar
+) {
+    vec2 pUv = clamp(prevUv, vec2(0.0), vec2(1.0));
+    float dC = lumaOf(texture(prevTex, pUv).rgb) - curC;
+    float dL = lumaOf(texture(prevTex, clamp(pUv + vec2(-texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb) - curL;
+    float dR = lumaOf(texture(prevTex, clamp(pUv + vec2( texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb) - curR;
+    float dU = lumaOf(texture(prevTex, clamp(pUv + vec2(0.0, -texel.y), vec2(0.0), vec2(1.0))).rgb) - curU;
+    float dD = lumaOf(texture(prevTex, clamp(pUv + vec2(0.0,  texel.y), vec2(0.0), vec2(1.0))).rgb) - curD;
+
+    // Slight center weighting keeps motion boundaries tight without sacrificing noise immunity
+    float ssd = (1.6 * dC * dC + dL * dL + dR * dR + dU * dU + dD * dD) * (1.0 / 5.6);
+    // Out-of-frame penalty prevents sticking vectors to border edges
+    vec2 oob = max(max(-prevUv, prevUv - vec2(1.0)), vec2(0.0));
+    float borderPenalty = dot(oob, oob) * 1e6;
+    return ssd * invNoiseVar + borderPenalty;
+}
+
+vec2 estimateMotionAndCost(
+    sampler2D prevTex,
+    vec2 uv,
+    vec2 texel,
+    float curC, float curL, float curR, float curU, float curD,
+    float invNoiseVar,
+    out float bestCostOut
+) {
+    // 1. Always evaluate zero-motion first (fast path & static-background stability bias)
+    float zeroCost = patchCost(prevTex, uv, uv, texel, curC, curL, curR, curU, curD, invNoiseVar);
+    vec2 bestMv = vec2(0.0);
+    float bestCost = zeroCost;
+
+    if (uMotionCompensationEnabled == 0 || zeroCost < 0.75) {
+        bestCostOut = zeroCost;
+        return bestMv;
+    }
+
+    // 2. Coarse diamond/octagonal search (radius ~3 px)
+    const vec2 coarseDirs[8] = vec2[8](
+        vec2(-3.0,  0.0), vec2( 3.0,  0.0), vec2( 0.0, -3.0), vec2( 0.0,  3.0),
+        vec2(-2.0, -2.0), vec2( 2.0, -2.0), vec2(-2.0,  2.0), vec2( 2.0,  2.0)
+    );
+    for (int i = 0; i < 8; ++i) {
+        vec2 mv = coarseDirs[i];
+        float c = patchCost(prevTex, uv, uv + mv * texel, texel, curC, curL, curR, curU, curD, invNoiseVar);
+        // Tiny motion prior prevents noisy flat areas from jumping unnecessarily
+        float penalized = c + 0.025 * dot(mv, mv);
+        if (penalized < bestCost) {
+            bestCost = c;
+            bestMv = mv;
+        }
+    }
+
+    // 3. Fine 1-px cross refinement around winning vector
+    vec2 centerMv = bestMv;
+    float cLeft  = patchCost(prevTex, uv, uv + (centerMv + vec2(-1.0,  0.0)) * texel, texel, curC, curL, curR, curU, curD, invNoiseVar);
+    float cRight = patchCost(prevTex, uv, uv + (centerMv + vec2( 1.0,  0.0)) * texel, texel, curC, curL, curR, curU, curD, invNoiseVar);
+    float cUp    = patchCost(prevTex, uv, uv + (centerMv + vec2( 0.0, -1.0)) * texel, texel, curC, curL, curR, curU, curD, invNoiseVar);
+    float cDown  = patchCost(prevTex, uv, uv + (centerMv + vec2( 0.0,  1.0)) * texel, texel, curC, curL, curR, curU, curD, invNoiseVar);
+
+    if (cLeft  < bestCost) { bestCost = cLeft;  bestMv = centerMv + vec2(-1.0,  0.0); }
+    if (cRight < bestCost) { bestCost = cRight; bestMv = centerMv + vec2( 1.0,  0.0); }
+    if (cUp    < bestCost) { bestCost = cUp;    bestMv = centerMv + vec2( 0.0, -1.0); }
+    if (cDown  < bestCost) { bestCost = cDown;  bestMv = centerMv + vec2( 0.0,  1.0); }
+
+    // 4. Sub-pixel parabolic refinement when the winning vector is centered
+    float denomX = (cLeft + cRight - 2.0 * bestCost);
+    if (length(bestMv - centerMv) < 0.01 && abs(denomX) > 1e-4 && cLeft >= bestCost && cRight >= bestCost) {
+        bestMv.x += clamp(0.5 * (cLeft - cRight) / denomX, -0.45, 0.45);
+    }
+    float denomY = (cUp + cDown - 2.0 * bestCost);
+    if (length(bestMv - centerMv) < 0.01 && abs(denomY) > 1e-4 && cUp >= bestCost && cDown >= bestCost) {
+        bestMv.y += clamp(0.5 * (cUp - cDown) / denomY, -0.45, 0.45);
+    }
+
+    bestCostOut = bestCost;
+    return bestMv;
+}
+
+// Evaluates one previous frame with motion compensation, gradient consistency,
+// chroma disocclusion detection, and smooth rational Cauchy weighting.
+float evaluateTemporalCandidate(
+    sampler2D prevTex,
+    vec2 uv,
+    vec2 texel,
+    vec3 centerYcc,
+    float curL, float curR, float curU, float curD,
+    float curGradMag,
+    float invNoiseVar,
+    float invChromaVar,
+    float rejectTightness,
+    float ageWeight,
+    out vec3 alignedYcc
+) {
+    float normPatchCost = 0.0;
+    vec2 mv = estimateMotionAndCost(
+        prevTex, uv, texel,
+        centerYcc.x, curL, curR, curU, curD,
+        invNoiseVar,
+        normPatchCost
+    );
+    vec2 alignedUv = clamp(uv + mv * texel, vec2(0.0), vec2(1.0));
+    alignedYcc = rgbToYcbcr(texture(prevTex, alignedUv).rgb);
+
+    // Structural gradient consistency (catches thin moving edges to eliminate ghosting)
+    float pL = lumaOf(texture(prevTex, clamp(alignedUv + vec2(-texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb);
+    float pR = lumaOf(texture(prevTex, clamp(alignedUv + vec2( texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb);
+    float pU = lumaOf(texture(prevTex, clamp(alignedUv + vec2(0.0, -texel.y), vec2(0.0), vec2(1.0))).rgb);
+    float pD = lumaOf(texture(prevTex, clamp(alignedUv + vec2(0.0,  texel.y), vec2(0.0), vec2(1.0))).rgb);
+    float prevGradMag = length(vec2(pR - pL, pD - pU));
+    float gradDiffNorm = (prevGradMag - curGradMag) * (prevGradMag - curGradMag) * (invNoiseVar * 0.5);
+
+    // Chroma disocclusion check (rejects foreground/background swaps)
+    vec2 dc = alignedYcc.yz - centerYcc.yz;
+    float chromaDiffNorm = dot(dc, dc) * invChromaVar;
+
+    // Combined robust Cauchy weight: smooth, artifact-free transition without hard gating
+    float totalError = (normPatchCost * 0.72 + gradDiffNorm * 0.28 + chromaDiffNorm * 0.55) / rejectTightness;
+    return ageWeight / (1.0 + totalError * totalError);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Frame Motion-Compensated Temporal Noise Reduction (linear light)
 // Sharpness directly narrows the active frame count (4 -> 3 -> 2) and tightens
-// the motion/edge rejection threshold so detail stays crisp at the cost of noise.
+// the structural Cauchy rejection so detail stays crisp at the cost of noise.
 // ---------------------------------------------------------------------------
 vec3 applyTemporalDenoise(vec3 centerRgb, vec2 uv) {
     if (uTemporalPrevCount <= 0 || uTemporalStrength <= 0.001) {
         return centerRgb;
     }
 
+    vec2 texel = 1.0 / vec2(uImageSize);
     vec3 centerYcc = rgbToYcbcr(centerRgb);
-    float signalLevel = max(centerYcc.x, 0.002);
+    float curL = lumaOf(texture(uLinearFrameTex, clamp(uv + vec2(-texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb);
+    float curR = lumaOf(texture(uLinearFrameTex, clamp(uv + vec2( texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb);
+    float curU = lumaOf(texture(uLinearFrameTex, clamp(uv + vec2(0.0, -texel.y), vec2(0.0), vec2(1.0))).rgb);
+    float curD = lumaOf(texture(uLinearFrameTex, clamp(uv + vec2(0.0,  texel.y), vec2(0.0), vec2(1.0))).rgb);
+    float curGradMag = length(vec2(curR - curL, curD - curU));
 
-    // Higher sharpness -> tighter motion threshold (rejects more pixels/frames, keeps crisper edges)
-    float thresholdScale = mix(2.75, 0.72, uTemporalSharpness);
-    float tSigmaY = max(uNoiseSigmaLuma * sqrt(signalLevel) * thresholdScale, 1e-4);
-    float tSigmaC = max(uNoiseSigmaChroma * sqrt(signalLevel) * thresholdScale * 1.15, 1e-4);
-    float invVarY = 0.5 / (tSigmaY * tSigmaY);
-    float invVarC = 0.5 / (tSigmaC * tSigmaC);
+    float noiseVar = sensorNoiseVar(centerYcc.x);
+    float invNoiseVar = 1.0 / noiseVar;
+    float invChromaVar = 1.0 / max(noiseVar * 2.2, 1e-6);
+
+    // Higher sharpness -> tighter rejection (keeps micro-edges crisp at the cost of more residual grain)
+    float rejectTightness = mix(3.20, 0.85, uTemporalSharpness);
 
     vec3 accumYcc = centerYcc;
     float totalW = 1.0;
 
-    // Frame t - 1
     if (uTemporalPrevCount >= 1) {
-        vec3 p0 = rgbToYcbcr(texture(uPrevFrame0, uv).rgb);
-        float dy = p0.x - centerYcc.x;
-        float dc = dot(p0.yz - centerYcc.yz, p0.yz - centerYcc.yz);
-        float w = 0.90 * exp(-(dy * dy) * invVarY - dc * invVarC);
-        accumYcc += p0 * w;
-        totalW += w;
+        vec3 p0Ycc;
+        float w0 = evaluateTemporalCandidate(
+            uPrevFrame0, uv, texel, centerYcc, curL, curR, curU, curD, curGradMag,
+            invNoiseVar, invChromaVar, rejectTightness, 0.94, p0Ycc
+        );
+        accumYcc += p0Ycc * w0;
+        totalW += w0;
     }
 
-    // Frame t - 2
     if (uTemporalPrevCount >= 2) {
-        vec3 p1 = rgbToYcbcr(texture(uPrevFrame1, uv).rgb);
-        float dy = p1.x - centerYcc.x;
-        float dc = dot(p1.yz - centerYcc.yz, p1.yz - centerYcc.yz);
-        float w = 0.75 * exp(-(dy * dy) * invVarY - dc * invVarC);
-        accumYcc += p1 * w;
-        totalW += w;
+        vec3 p1Ycc;
+        float w1 = evaluateTemporalCandidate(
+            uPrevFrame1, uv, texel, centerYcc, curL, curR, curU, curD, curGradMag,
+            invNoiseVar, invChromaVar, rejectTightness, 0.82, p1Ycc
+        );
+        accumYcc += p1Ycc * w1;
+        totalW += w1;
     }
 
-    // Frame t - 3
     if (uTemporalPrevCount >= 3) {
-        vec3 p2 = rgbToYcbcr(texture(uPrevFrame2, uv).rgb);
-        float dy = p2.x - centerYcc.x;
-        float dc = dot(p2.yz - centerYcc.yz, p2.yz - centerYcc.yz);
-        float w = 0.60 * exp(-(dy * dy) * invVarY - dc * invVarC);
-        accumYcc += p2 * w;
-        totalW += w;
+        vec3 p2Ycc;
+        float w2 = evaluateTemporalCandidate(
+            uPrevFrame2, uv, texel, centerYcc, curL, curR, curU, curD, curGradMag,
+            invNoiseVar, invChromaVar, rejectTightness, 0.68, p2Ycc
+        );
+        accumYcc += p2Ycc * w2;
+        totalW += w2;
     }
 
     vec3 blendedYcc = mix(centerYcc, accumYcc / totalW, clamp(uTemporalStrength, 0.0, 1.0));
@@ -225,7 +374,9 @@ vec3 applyTemporalDenoise(vec3 centerRgb, vec2 uv) {
 }
 
 // ---------------------------------------------------------------------------
-// Independent Spatial Luminance & Chroma Edge-Preserving Bilateral NR
+// Wiener-Adaptive Spatial Luminance NR + Wide-Radius Luma-Guided Chroma NR
+// Uses exact DNG Poisson-Gaussian noise variance so flat noisy shadows clean up
+// cleanly while high-frequency textures/edges stay natural and crisp.
 // ---------------------------------------------------------------------------
 vec3 applySpatialDenoise(vec3 centerRgb, vec2 centerUv) {
     if (uLumaDenoiseStrength <= 0.001 && uChromaDenoiseStrength <= 0.001) {
@@ -234,53 +385,74 @@ vec3 applySpatialDenoise(vec3 centerRgb, vec2 centerUv) {
 
     vec2 texel = 1.0 / vec2(uImageSize);
     vec3 centerYcc = rgbToYcbcr(centerRgb);
+    float expectedVar = sensorNoiseVar(centerYcc.x);
+    float expectedStd = sqrt(expectedVar);
 
-    float signalLevel = max(centerYcc.x, 0.002);
-    float sLuma = max(uNoiseSigmaLuma * sqrt(signalLevel) * mix(0.35, 2.35, uLumaDenoiseStrength), 1e-4);
-    float sChroma = max(uNoiseSigmaChroma * sqrt(signalLevel) * mix(0.65, 4.20, uChromaDenoiseStrength), 1e-4);
+    // Estimate local 3x3 luminance variance to protect fine textures (Wiener edge awareness)
+    float l1 = lumaOf(texture(uLinearFrameTex, clamp(centerUv + vec2(-texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb);
+    float r1 = lumaOf(texture(uLinearFrameTex, clamp(centerUv + vec2( texel.x, 0.0), vec2(0.0), vec2(1.0))).rgb);
+    float u1 = lumaOf(texture(uLinearFrameTex, clamp(centerUv + vec2(0.0, -texel.y), vec2(0.0), vec2(1.0))).rgb);
+    float d1 = lumaOf(texture(uLinearFrameTex, clamp(centerUv + vec2(0.0,  texel.y), vec2(0.0), vec2(1.0))).rgb);
+    float meanY = (centerYcc.x + l1 + r1 + u1 + d1) * 0.2;
+    float localVar = (
+        (centerYcc.x - meanY) * (centerYcc.x - meanY) +
+        (l1 - meanY) * (l1 - meanY) +
+        (r1 - meanY) * (r1 - meanY) +
+        (u1 - meanY) * (u1 - meanY) +
+        (d1 - meanY) * (d1 - meanY)
+    ) * 0.2;
+    // Flat region -> edgeFactor ~ 0 (full NR). Strong texture/edge -> edgeFactor ~ 1 (preserve detail).
+    float edgeFactor = clamp((localVar - expectedVar * 1.15) / max(localVar + expectedVar * 0.5, 1e-6), 0.0, 1.0);
+    float adaptiveLumaMix = clamp(uLumaDenoiseStrength * mix(0.92, 0.28, edgeFactor), 0.0, 1.0);
+
+    float sLuma = max(expectedStd * mix(0.55, 2.50, uLumaDenoiseStrength), 1e-4);
+    float sChroma = max(expectedStd * mix(1.00, 4.80, uChromaDenoiseStrength), 1e-4);
+    float sChromaGuideY = max(expectedStd * mix(1.20, 3.20, uChromaDenoiseStrength), 1e-4);
 
     float invLumaVar = 0.5 / (sLuma * sLuma);
     float invChromaVar = 0.5 / (sChroma * sChroma);
-    const float spatialSigma = 1.65;
-    const float invSpatialVar = 0.5 / (spatialSigma * spatialSigma);
+    float invGuideYVar = 0.5 / (sChromaGuideY * sChromaGuideY);
 
     float sumY = centerYcc.x;
     float wY = 1.0;
     vec2 sumC = centerYcc.yz;
     float wC = 1.0;
 
-    // Fast 12-tap edge-preserving diamond kernel (~2x faster than full 5x5 on mobile GPUs)
-    const ivec2 taps[12] = ivec2[12](
+    // 16-tap multi-ring kernel: inner 12 taps handle Luma + Chroma; outer 4 taps (±3..±4 px)
+    // widen Chroma NR specifically to obliterate ISO 3200-12800 color blotches without softening luma.
+    const ivec2 taps[16] = ivec2[16](
         ivec2(-1,  0), ivec2( 1,  0), ivec2( 0, -1), ivec2( 0,  1),
         ivec2(-1, -1), ivec2( 1, -1), ivec2(-1,  1), ivec2( 1,  1),
-        ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2)
+        ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2),
+        ivec2(-4,  0), ivec2( 4,  0), ivec2( 0, -4), ivec2( 0,  4)
     );
 
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 16; ++i) {
         vec2 off = vec2(taps[i]);
         vec2 tapUv = clamp(centerUv + off * texel, vec2(0.0), vec2(1.0));
         vec3 tapYcc = rgbToYcbcr(texture(uLinearFrameTex, tapUv).rgb);
 
         float dSpatial = dot(off, off);
-        float wSpatial = exp(-dSpatial * invSpatialVar);
         float dLuma = tapYcc.x - centerYcc.x;
 
-        if (uLumaDenoiseStrength > 0.001) {
-            float lumaWeight = wSpatial * exp(-(dLuma * dLuma) * invLumaVar);
+        if (uLumaDenoiseStrength > 0.001 && i < 12) {
+            float wSpatialL = exp(-dSpatial * (0.5 / (1.75 * 1.75)));
+            float lumaWeight = wSpatialL * exp(-(dLuma * dLuma) * invLumaVar);
             sumY += tapYcc.x * lumaWeight;
             wY += lumaWeight;
         }
 
         if (uChromaDenoiseStrength > 0.001) {
-            float dChroma = dot(tapYcc.yz - centerYcc.yz, tapYcc.yz - centerYcc.yz);
-            float chromaWeight = wSpatial * exp(-(dLuma * dLuma) * (invLumaVar * 0.22) - dChroma * invChromaVar);
+            float wSpatialC = exp(-dSpatial * (0.5 / (3.10 * 3.10)));
+            vec2 dChromaVec = tapYcc.yz - centerYcc.yz;
+            float chromaWeight = wSpatialC * exp(-(dLuma * dLuma) * invGuideYVar - dot(dChromaVec, dChromaVec) * invChromaVar);
             sumC += tapYcc.yz * chromaWeight;
             wC += chromaWeight;
         }
     }
 
     vec3 denoisedYcc = vec3(
-        mix(centerYcc.x, sumY / wY, clamp(uLumaDenoiseStrength * 0.90, 0.0, 1.0)),
+        mix(centerYcc.x, sumY / wY, adaptiveLumaMix),
         mix(centerYcc.y, sumC.x / wC, clamp(uChromaDenoiseStrength, 0.0, 1.0)),
         mix(centerYcc.z, sumC.y / wC, clamp(uChromaDenoiseStrength, 0.0, 1.0))
     );
