@@ -201,6 +201,7 @@ fun ToggleSliderControl(
     sliderLabel: String,
     switchTestTag: String,
     sliderTestTag: String,
+    onValueChangeFinished: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -272,6 +273,7 @@ fun ToggleSliderControl(
                 Slider(
                     value = sliderValue,
                     onValueChange = onSliderChange,
+                    onValueChangeFinished = onValueChangeFinished,
                     valueRange = 0f..1f,
                     modifier = Modifier
                         .fillMaxWidth()

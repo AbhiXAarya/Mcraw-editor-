@@ -143,6 +143,12 @@ public:
     McrawStatus open(int rawFd);
 
     /**
+     * Opens an .mcraw container directly from a filesystem path (e.g., app-private staged cache
+     * fallback when Android Scoped Storage / SELinux denies reopening /proc/self/fd/<fd>).
+     */
+    McrawStatus openPath(const std::string& filePath);
+
+    /**
      * Releases decoder resources and closes the duplicated FileDescriptor.
      */
     void close() noexcept;
@@ -203,6 +209,7 @@ private:
     std::vector<int64_t> mFrameTimestampsNs;
     std::string mLastError;
 
+    McrawStatus finishOpenLocked(const std::string& sourceLabel);
     void setError(std::string msg);
 };
 

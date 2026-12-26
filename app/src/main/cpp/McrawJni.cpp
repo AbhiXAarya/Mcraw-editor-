@@ -86,6 +86,41 @@ Java_com_example_nativebridge_McrawNativeReader_nativeOpenFd(
     return static_cast<jint>(status);
 }
 
+JNIEXPORT jint JNICALL
+Java_com_example_nativebridge_McrawNativeReader_nativeOpenPath(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jstring path
+) {
+    auto* reader = fromHandle(handle);
+    if (reader == nullptr) {
+        return static_cast<jint>(rawcine::McrawStatus::InvalidHandle);
+    }
+    if (path == nullptr) {
+        return static_cast<jint>(rawcine::McrawStatus::OpenFailed);
+    }
+    const char* pathChars = env->GetStringUTFChars(path, nullptr);
+    if (pathChars == nullptr) {
+        return static_cast<jint>(rawcine::McrawStatus::OpenFailed);
+    }
+    std::string filePath(pathChars);
+    env->ReleaseStringUTFChars(path, pathChars);
+
+    const auto status = reader->openPath(filePath);
+    if (status != rawcine::McrawStatus::Ok) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            kJniTag,
+            "nativeOpenPath(%s) -> %s: %s",
+            filePath.c_str(),
+            rawcine::mcrawStatusToString(status),
+            reader->getLastError().c_str()
+        );
+    }
+    return static_cast<jint>(status);
+}
+
 JNIEXPORT void JNICALL
 Java_com_example_nativebridge_McrawNativeReader_nativeClose(
     JNIEnv* /*env*/,

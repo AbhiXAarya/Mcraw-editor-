@@ -20,15 +20,28 @@ uniform vec2 uFocalLength;      // fx, fy (pixels)
 uniform vec2 uPrincipalPoint;   // cx, cy (pixels)
 uniform vec4 uDistortion;       // k1, k2, k3, k4
 
-// Adaptive linear-space YCbCr edge-preserving denoise
+// Advanced Noise Reduction Engine (independent linear-space YCbCr + Temporal NR)
 uniform int uDenoiseEnabled;
-uniform float uDenoiseStrength; // 0.0 .. 1.0
-uniform float uNoiseSigmaLuma;  // Derived from DNG NoiseProfile & ISO
+uniform float uLumaDenoiseStrength;     // 0.0 .. 1.0 (spatial Y bilateral)
+uniform float uChromaDenoiseStrength;   // 0.0 .. 1.0 (spatial Cb/Cr bilateral)
+uniform float uNoiseSigmaLuma;          // Derived from DNG NoiseProfile & ISO
 uniform float uNoiseSigmaChroma;
+
+// Multi-frame Temporal NR (up to 3 previous linear RGBA16F frames = 4-frame window)
+uniform int uTemporalEnabled;
+uniform int uTemporalPrevCount;         // 0..3 valid previous frames allowed by sharpness
+uniform float uTemporalStrength;        // 0.0 .. 1.0 blend strength
+uniform float uTemporalSharpness;       // 0.0 (max clean / 4 frames) .. 1.0 (sharpest / 2 frames)
+uniform sampler2D uPrevFrame0;          // t - 1
+uniform sampler2D uPrevFrame1;          // t - 2
+uniform sampler2D uPrevFrame2;          // t - 3
 
 // Transfer curve selection:
 // 0 = ARRI LogC3 (EI 800), 1 = Sony S-Log3, 2 = BT.2100 HLG
 uniform int uLogCurve;
+
+// Preview display tone-mapping toggle (ALWAYS 0 during HEVC export!)
+uniform int uPreviewViewTransform;
 
 // Optional creative / technical .cube 3D LUT applied after Log/HDR encoding
 uniform int uLut3dEnabled;
@@ -60,7 +73,6 @@ mat3 interpolateRowMatrix(float normalizedY) {
 }
 
 vec2 applyFisheyeDistortion(vec2 pixelCoord) {
-    // Only run polynomial distortion when coefficients are non-zero
     if (dot(abs(uDistortion), vec4(1.0)) < 1e-7) {
         return pixelCoord;
     }
@@ -90,15 +102,11 @@ vec2 warpUv(vec2 outUv) {
     vec2 center = sizeF * 0.5;
     vec2 px = outUv * sizeF;
 
-    // Apply adaptive crop scale around frame center
     vec2 zoomed = center + (px - center) / max(uCropScale, 1.0);
-
-    // Apply rolling-shutter row homography
     mat3 h = interpolateRowMatrix(outUv.y);
     vec3 proj = h * vec3(zoomed, 1.0);
     vec2 warpedPx = proj.xy / max(proj.z, 1e-5);
 
-    // Apply lens distortion mapping
     vec2 distortedPx = applyFisheyeDistortion(warpedPx);
     return distortedPx / sizeF;
 }
@@ -143,8 +151,7 @@ vec3 sampleCatmullRom(vec2 uv) {
 }
 
 // ---------------------------------------------------------------------------
-// Edge-preserving opponent YCbCr bilateral denoise (linear light)
-// Stronger chroma suppression removes color blotches without smearing luma detail.
+// Opponent YCbCr conversion (BT.2020-derived luma weights in linear light)
 // ---------------------------------------------------------------------------
 vec3 rgbToYcbcr(vec3 c) {
     float y = dot(c, vec3(0.2627, 0.6780, 0.0593));
@@ -160,14 +167,77 @@ vec3 ycbcrToRgb(vec3 ycc) {
     return max(vec3(r, g, b), vec3(0.0));
 }
 
-vec3 applyAdaptiveDenoise(vec3 centerRgb, vec2 centerUv) {
+// ---------------------------------------------------------------------------
+// Motion-aware Multi-Frame Temporal Noise Reduction (linear light)
+// Sharpness directly narrows the active frame count (4 -> 3 -> 2) and tightens
+// the motion/edge rejection threshold so detail stays crisp at the cost of noise.
+// ---------------------------------------------------------------------------
+vec3 applyTemporalDenoise(vec3 centerRgb, vec2 uv) {
+    if (uTemporalPrevCount <= 0 || uTemporalStrength <= 0.001) {
+        return centerRgb;
+    }
+
+    vec3 centerYcc = rgbToYcbcr(centerRgb);
+    float signalLevel = max(centerYcc.x, 0.002);
+
+    // Higher sharpness -> tighter motion threshold (rejects more pixels/frames, keeps crisper edges)
+    float thresholdScale = mix(2.75, 0.72, uTemporalSharpness);
+    float tSigmaY = max(uNoiseSigmaLuma * sqrt(signalLevel) * thresholdScale, 1e-4);
+    float tSigmaC = max(uNoiseSigmaChroma * sqrt(signalLevel) * thresholdScale * 1.15, 1e-4);
+    float invVarY = 0.5 / (tSigmaY * tSigmaY);
+    float invVarC = 0.5 / (tSigmaC * tSigmaC);
+
+    vec3 accumYcc = centerYcc;
+    float totalW = 1.0;
+
+    // Frame t - 1
+    if (uTemporalPrevCount >= 1) {
+        vec3 p0 = rgbToYcbcr(texture(uPrevFrame0, uv).rgb);
+        float dy = p0.x - centerYcc.x;
+        float dc = dot(p0.yz - centerYcc.yz, p0.yz - centerYcc.yz);
+        float w = 0.90 * exp(-(dy * dy) * invVarY - dc * invVarC);
+        accumYcc += p0 * w;
+        totalW += w;
+    }
+
+    // Frame t - 2
+    if (uTemporalPrevCount >= 2) {
+        vec3 p1 = rgbToYcbcr(texture(uPrevFrame1, uv).rgb);
+        float dy = p1.x - centerYcc.x;
+        float dc = dot(p1.yz - centerYcc.yz, p1.yz - centerYcc.yz);
+        float w = 0.75 * exp(-(dy * dy) * invVarY - dc * invVarC);
+        accumYcc += p1 * w;
+        totalW += w;
+    }
+
+    // Frame t - 3
+    if (uTemporalPrevCount >= 3) {
+        vec3 p2 = rgbToYcbcr(texture(uPrevFrame2, uv).rgb);
+        float dy = p2.x - centerYcc.x;
+        float dc = dot(p2.yz - centerYcc.yz, p2.yz - centerYcc.yz);
+        float w = 0.60 * exp(-(dy * dy) * invVarY - dc * invVarC);
+        accumYcc += p2 * w;
+        totalW += w;
+    }
+
+    vec3 blendedYcc = mix(centerYcc, accumYcc / totalW, clamp(uTemporalStrength, 0.0, 1.0));
+    return ycbcrToRgb(blendedYcc);
+}
+
+// ---------------------------------------------------------------------------
+// Independent Spatial Luminance & Chroma Edge-Preserving Bilateral NR
+// ---------------------------------------------------------------------------
+vec3 applySpatialDenoise(vec3 centerRgb, vec2 centerUv) {
+    if (uLumaDenoiseStrength <= 0.001 && uChromaDenoiseStrength <= 0.001) {
+        return centerRgb;
+    }
+
     vec2 texel = 1.0 / vec2(uImageSize);
     vec3 centerYcc = rgbToYcbcr(centerRgb);
 
-    // Shot-noise scales approximately with sqrt(signal) in linear light
     float signalLevel = max(centerYcc.x, 0.002);
-    float sLuma = max(uNoiseSigmaLuma * sqrt(signalLevel) * mix(0.4, 2.2, uDenoiseStrength), 1e-4);
-    float sChroma = max(uNoiseSigmaChroma * sqrt(signalLevel) * mix(0.8, 3.8, uDenoiseStrength), 1e-4);
+    float sLuma = max(uNoiseSigmaLuma * sqrt(signalLevel) * mix(0.35, 2.35, uLumaDenoiseStrength), 1e-4);
+    float sChroma = max(uNoiseSigmaChroma * sqrt(signalLevel) * mix(0.65, 4.20, uChromaDenoiseStrength), 1e-4);
 
     float invLumaVar = 0.5 / (sLuma * sLuma);
     float invChromaVar = 0.5 / (sChroma * sChroma);
@@ -193,23 +263,26 @@ vec3 applyAdaptiveDenoise(vec3 centerRgb, vec2 centerUv) {
 
         float dSpatial = dot(off, off);
         float wSpatial = exp(-dSpatial * invSpatialVar);
-
         float dLuma = tapYcc.x - centerYcc.x;
-        float lumaWeight = wSpatial * exp(-(dLuma * dLuma) * invLumaVar);
 
-        float dChroma = dot(tapYcc.yz - centerYcc.yz, tapYcc.yz - centerYcc.yz);
-        float chromaWeight = wSpatial * exp(-(dLuma * dLuma) * (invLumaVar * 0.25) - dChroma * invChromaVar);
+        if (uLumaDenoiseStrength > 0.001) {
+            float lumaWeight = wSpatial * exp(-(dLuma * dLuma) * invLumaVar);
+            sumY += tapYcc.x * lumaWeight;
+            wY += lumaWeight;
+        }
 
-        sumY += tapYcc.x * lumaWeight;
-        wY += lumaWeight;
-        sumC += tapYcc.yz * chromaWeight;
-        wC += chromaWeight;
+        if (uChromaDenoiseStrength > 0.001) {
+            float dChroma = dot(tapYcc.yz - centerYcc.yz, tapYcc.yz - centerYcc.yz);
+            float chromaWeight = wSpatial * exp(-(dLuma * dLuma) * (invLumaVar * 0.22) - dChroma * invChromaVar);
+            sumC += tapYcc.yz * chromaWeight;
+            wC += chromaWeight;
+        }
     }
 
     vec3 denoisedYcc = vec3(
-        mix(centerYcc.x, sumY / wY, uDenoiseStrength * 0.85),
-        mix(centerYcc.y, sumC.x / wC, clamp(uDenoiseStrength * 1.15, 0.0, 1.0)),
-        mix(centerYcc.z, sumC.y / wC, clamp(uDenoiseStrength * 1.15, 0.0, 1.0))
+        mix(centerYcc.x, sumY / wY, clamp(uLumaDenoiseStrength * 0.90, 0.0, 1.0)),
+        mix(centerYcc.y, sumC.x / wC, clamp(uChromaDenoiseStrength, 0.0, 1.0)),
+        mix(centerYcc.z, sumC.y / wC, clamp(uChromaDenoiseStrength, 0.0, 1.0))
     );
     return ycbcrToRgb(denoisedYcc);
 }
@@ -217,8 +290,6 @@ vec3 applyAdaptiveDenoise(vec3 centerRgb, vec2 centerUv) {
 // ---------------------------------------------------------------------------
 // Cinema Transfer Curves (OETF)
 // ---------------------------------------------------------------------------
-
-// Official ARRI LogC3 (EI 800) curve
 float encodeArriLogC3(float x) {
     const float cut = 0.010591;
     const float a = 5.555556;
@@ -235,7 +306,6 @@ float encodeArriLogC3(float x) {
     }
 }
 
-// Official Sony S-Log3 curve
 float encodeSLog3(float x) {
     const float cut = 0.01125000;
     float safeX = max(x, 0.0);
@@ -246,11 +316,10 @@ float encodeSLog3(float x) {
     }
 }
 
-// Official ITU-R BT.2100 HLG OETF
 float encodeHlg(float x) {
     const float a = 0.17883277;
-    const float b = 0.28466892; // 1 - 4*a
-    const float c = 0.55991073; // 0.5 - a * ln(4*a)
+    const float b = 0.28466892;
+    const float c = 0.55991073;
     float safeX = clamp(x, 0.0, 1.0);
     if (safeX <= (1.0 / 12.0)) {
         return sqrt(3.0 * safeX);
@@ -281,10 +350,15 @@ vec3 applyTransferCurve(vec3 linearRgb) {
     }
 }
 
+// Gentle display-referred tone curve strictly for interactive editor preview
+vec3 applyPreviewViewCurve(vec3 linearRgb) {
+    vec3 mapped = linearRgb / (linearRgb + vec3(0.42));
+    return pow(clamp(mapped * 1.18, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+}
+
 void main() {
     vec2 srcUv = warpUv(vUv);
 
-    // Out-of-bounds pixels after stabilization fall back to black cleanly
     if (srcUv.x < 0.0 || srcUv.x > 1.0 || srcUv.y < 0.0 || srcUv.y > 1.0) {
         fragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
@@ -292,16 +366,28 @@ void main() {
 
     vec3 linearRgb = sampleCatmullRom(srcUv);
 
-    if (uDenoiseEnabled != 0 && uDenoiseStrength > 0.001) {
-        linearRgb = applyAdaptiveDenoise(linearRgb, srcUv);
+    if (uDenoiseEnabled != 0) {
+        // Temporal runs first in linear light to lower shot noise variance across frames
+        if (uTemporalEnabled != 0) {
+            linearRgb = applyTemporalDenoise(linearRgb, srcUv);
+        }
+        // Independent spatial Luminance + Chroma bilateral NR cleans residual grain & blotches
+        linearRgb = applySpatialDenoise(linearRgb, srcUv);
     }
 
-    vec3 encoded = clamp(applyTransferCurve(linearRgb), vec3(0.0), vec3(1.0));
+    vec3 encoded;
+    if (uPreviewViewTransform != 0) {
+        encoded = applyPreviewViewCurve(linearRgb);
+    } else {
+        encoded = clamp(applyTransferCurve(linearRgb), vec3(0.0), vec3(1.0));
+    }
 
     if (uLut3dEnabled != 0 && uLut3dIntensity > 0.001) {
+        vec3 logBasis = (uPreviewViewTransform != 0)
+            ? clamp(applyTransferCurve(linearRgb), vec3(0.0), vec3(1.0))
+            : encoded;
         vec3 span = max(uLut3dDomainMax - uLut3dDomainMin, vec3(1e-5));
-        vec3 normCoord = clamp((encoded - uLut3dDomainMin) / span, vec3(0.0), vec3(1.0));
-        // Half-texel offset ensures exact corner fidelity with GL_LINEAR trilinear filtering
+        vec3 normCoord = clamp((logBasis - uLut3dDomainMin) / span, vec3(0.0), vec3(1.0));
         float scale = (uLut3dSize - 1.0) / max(uLut3dSize, 1.0);
         float offset = 0.5 / max(uLut3dSize, 1.0);
         vec3 lutRgb = texture(uLut3dTex, normCoord * scale + offset).rgb;

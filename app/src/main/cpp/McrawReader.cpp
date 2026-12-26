@@ -4,10 +4,15 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 
 #if defined(RAWCINE_HAS_MOTIONCAM_DECODER) && RAWCINE_HAS_MOTIONCAM_DECODER
@@ -175,6 +180,90 @@ std::string buildProcFdPath(int fd) {
     return "/proc/self/fd/" + std::to_string(fd);
 }
 
+std::string resolveProcFdTarget(int fd) {
+    const std::string linkPath = buildProcFdPath(fd);
+    char buffer[PATH_MAX];
+    const ssize_t len = ::readlink(linkPath.c_str(), buffer, sizeof(buffer) - 1);
+    if (len <= 0) {
+        return {};
+    }
+    buffer[len] = '\0';
+    std::string target(buffer, static_cast<size_t>(len));
+    constexpr const char* kDeletedSuffix = " (deleted)";
+    const size_t suffixLen = std::strlen(kDeletedSuffix);
+    if (target.size() >= suffixLen &&
+        target.compare(target.size() - suffixLen, suffixLen, kDeletedSuffix) == 0) {
+        return {};
+    }
+    return target;
+}
+
+bool canFopenRead(const std::string& path, int& outErrno) {
+    errno = 0;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (fp != nullptr) {
+        std::fclose(fp);
+        outErrno = 0;
+        return true;
+    }
+    outErrno = errno;
+    return false;
+}
+
+#if defined(RAWCINE_HAS_MOTIONCAM_DECODER) && RAWCINE_HAS_MOTIONCAM_DECODER
+template <typename DecoderT>
+std::unique_ptr<DecoderT> openDecoderFromFd(int dupFd, std::string& outSourceDesc) {
+    // Prefer direct FD or FILE* constructors if the linked motioncam-decoder exposes them,
+    // bypassing Android's /proc/self/fd symlink reopen (which SELinux/FUSE may reject).
+    if constexpr (std::is_constructible_v<DecoderT, int>) {
+        const int decoderFd = ::dup(dupFd);
+        if (decoderFd >= 0) {
+            outSourceDesc = "fd=" + std::to_string(decoderFd);
+            return std::make_unique<DecoderT>(decoderFd);
+        }
+    } else if constexpr (std::is_constructible_v<DecoderT, FILE*>) {
+        const int decoderFd = ::dup(dupFd);
+        if (decoderFd >= 0) {
+            FILE* fp = ::fdopen(decoderFd, "rb");
+            if (fp != nullptr) {
+                outSourceDesc = "FILE*(fd=" + std::to_string(decoderFd) + ")";
+                return std::make_unique<DecoderT>(fp);
+            }
+            ::close(decoderFd);
+        }
+    }
+
+    // Fallback for path-only Decoder(const std::string&):
+    // 1. Try resolved real path if readlink() yields a readable regular path.
+    std::string lastErrDetail;
+    const std::string resolved = resolveProcFdTarget(dupFd);
+    if (!resolved.empty() && resolved[0] == '/') {
+        int probeErr = 0;
+        if (canFopenRead(resolved, probeErr)) {
+            outSourceDesc = resolved;
+            return std::make_unique<DecoderT>(resolved);
+        }
+        lastErrDetail = "resolved='" + resolved + "' fopen errno=" + std::to_string(probeErr) +
+                        " (" + std::strerror(probeErr) + ")";
+    }
+
+    // 2. Try /proc/self/fd/<fd> directly and record exact errno if Android denies reopening it.
+    const std::string procPath = buildProcFdPath(dupFd);
+    int procErr = 0;
+    if (!canFopenRead(procPath, procErr)) {
+        std::string msg = "Failed to open " + procPath + " (errno=" + std::to_string(procErr) +
+                          ": " + std::strerror(procErr) + ")";
+        if (!lastErrDetail.empty()) {
+            msg += "; " + lastErrDetail;
+        }
+        throw std::runtime_error(msg);
+    }
+
+    outSourceDesc = procPath;
+    return std::make_unique<DecoderT>(procPath);
+}
+#endif
+
 }  // namespace
 
 struct McrawReader::Impl {
@@ -223,39 +312,9 @@ void McrawReader::close() noexcept {
     }
 }
 
-McrawStatus McrawReader::open(int rawFd) {
-    if (rawFd < 0) {
-        setError("Invalid FileDescriptor received by McrawReader::open");
-        return McrawStatus::InvalidFd;
-    }
-
-    close();
-
-    std::lock_guard<std::mutex> lock(mMutex);
-
-    // Duplicate the FD so native code owns its descriptor lifetime independently of Kotlin.
-    const int dupFd = ::dup(rawFd);
-    if (dupFd < 0) {
-        setError(std::string("dup() failed: ") + std::strerror(errno));
-        return McrawStatus::InvalidFd;
-    }
-
-    // Rewind duplicated descriptor to start of container.
-    if (::lseek(dupFd, 0, SEEK_SET) < 0) {
-        // Non-seekable pipes cannot be parsed as random-access .mcraw containers.
-        const int err = errno;
-        ::close(dupFd);
-        setError(std::string("FileDescriptor is not seekable: ") + std::strerror(err));
-        return McrawStatus::OpenFailed;
-    }
-
-    mDupFd = dupFd;
-
+McrawStatus McrawReader::finishOpenLocked(const std::string& sourceLabel) {
 #if defined(RAWCINE_HAS_MOTIONCAM_DECODER) && RAWCINE_HAS_MOTIONCAM_DECODER
     try {
-        const std::string fdPath = buildProcFdPath(mDupFd);
-        mImpl->decoder = std::make_unique<motioncam::Decoder>(fdPath);
-
         const auto containerMeta = mImpl->decoder->getContainerMetadata();
         populateCalibrationFromJson(containerMeta.dump(), mContainerInfo);
 
@@ -324,8 +383,8 @@ McrawStatus McrawReader::open(int rawFd) {
         __android_log_print(
             ANDROID_LOG_INFO,
             kLogTag,
-            "Opened .mcraw fd=%d | %dx%d | frames=%d | fps=%.3f | gyro=%d | accel=%d | audioChunks=%d",
-            mDupFd,
+            "Opened .mcraw (%s) | %dx%d | frames=%d | fps=%.3f | gyro=%d | accel=%d | audioChunks=%d",
+            sourceLabel.c_str(),
             mContainerInfo.width,
             mContainerInfo.height,
             mContainerInfo.frameCount,
@@ -338,14 +397,116 @@ McrawStatus McrawReader::open(int rawFd) {
     } catch (const std::exception& e) {
         mImpl->decoder.reset();
         mImpl->frameKeys.clear();
+        if (mDupFd >= 0) {
+            ::close(mDupFd);
+            mDupFd = -1;
+        }
+        setError(std::string("motioncam::Decoder failed to open stream: ") + e.what());
+        return McrawStatus::OpenFailed;
+    }
+#else
+    (void)sourceLabel;
+    if (mDupFd >= 0) {
+        ::close(mDupFd);
+        mDupFd = -1;
+    }
+    setError(
+        "libmotioncam_decoder.a is not linked into this build yet. "
+        "Run scripts/build_native_deps.sh and rebuild to enable .mcraw decoding."
+    );
+    return McrawStatus::EngineNotLinked;
+#endif
+}
+
+McrawStatus McrawReader::open(int rawFd) {
+    if (rawFd < 0) {
+        setError("Invalid FileDescriptor received by McrawReader::open");
+        return McrawStatus::InvalidFd;
+    }
+
+    close();
+
+    std::lock_guard<std::mutex> lock(mMutex);
+
+    // Duplicate the FD so native code owns its descriptor lifetime independently of Kotlin.
+    const int dupFd = ::dup(rawFd);
+    if (dupFd < 0) {
+        setError(std::string("dup() failed: ") + std::strerror(errno));
+        return McrawStatus::InvalidFd;
+    }
+
+    // Rewind duplicated descriptor to start of container.
+    if (::lseek(dupFd, 0, SEEK_SET) < 0) {
+        // Non-seekable pipes cannot be parsed as random-access .mcraw containers.
+        const int err = errno;
+        ::close(dupFd);
+        setError(std::string("FileDescriptor is not seekable: ") + std::strerror(err));
+        return McrawStatus::OpenFailed;
+    }
+
+    struct stat st {};
+    if (::fstat(dupFd, &st) == 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            kLogTag,
+            "McrawReader::open rawFd=%d dupFd=%d size=%lld bytes mode=0%o",
+            rawFd,
+            dupFd,
+            static_cast<long long>(st.st_size),
+            static_cast<unsigned int>(st.st_mode)
+        );
+    }
+
+    mDupFd = dupFd;
+
+#if defined(RAWCINE_HAS_MOTIONCAM_DECODER) && RAWCINE_HAS_MOTIONCAM_DECODER
+    try {
+        std::string sourceDesc;
+        mImpl->decoder = openDecoderFromFd<motioncam::Decoder>(mDupFd, sourceDesc);
+        return finishOpenLocked(sourceDesc);
+    } catch (const std::exception& e) {
+        mImpl->decoder.reset();
+        mImpl->frameKeys.clear();
         ::close(mDupFd);
         mDupFd = -1;
         setError(std::string("motioncam::Decoder failed to open stream: ") + e.what());
         return McrawStatus::OpenFailed;
     }
 #else
-    ::close(mDupFd);
-    mDupFd = -1;
+    return finishOpenLocked("fd");
+#endif
+}
+
+McrawStatus McrawReader::openPath(const std::string& filePath) {
+    if (filePath.empty()) {
+        setError("Empty file path passed to McrawReader::openPath");
+        return McrawStatus::OpenFailed;
+    }
+
+    close();
+
+    std::lock_guard<std::mutex> lock(mMutex);
+
+#if defined(RAWCINE_HAS_MOTIONCAM_DECODER) && RAWCINE_HAS_MOTIONCAM_DECODER
+    int probeErr = 0;
+    if (!canFopenRead(filePath, probeErr)) {
+        setError(
+            "Failed to open path '" + filePath + "' (errno=" + std::to_string(probeErr) +
+            ": " + std::strerror(probeErr) + ")"
+        );
+        return McrawStatus::OpenFailed;
+    }
+
+    try {
+        mImpl->decoder = std::make_unique<motioncam::Decoder>(filePath);
+        return finishOpenLocked(filePath);
+    } catch (const std::exception& e) {
+        mImpl->decoder.reset();
+        mImpl->frameKeys.clear();
+        setError(std::string("motioncam::Decoder failed to open path: ") + e.what());
+        return McrawStatus::OpenFailed;
+    }
+#else
     setError(
         "libmotioncam_decoder.a is not linked into this build yet. "
         "Run scripts/build_native_deps.sh and rebuild to enable .mcraw decoding."

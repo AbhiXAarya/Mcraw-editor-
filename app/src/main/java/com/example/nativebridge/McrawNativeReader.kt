@@ -3,7 +3,12 @@ package com.example.nativebridge
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
+import android.provider.OpenableColumns
+import android.util.Log
 import java.io.Closeable
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -116,12 +121,30 @@ class McrawNativeReader : Closeable {
         get() = nativeIsDecoderLinked()
 
     @Throws(McrawException::class)
-    fun open(contentResolver: ContentResolver, uri: Uri): McrawContainerInfo {
+    fun open(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        cacheDir: File? = null,
+    ): McrawContainerInfo {
         val pfd = contentResolver.openFileDescriptor(uri, "r")
             ?: throw McrawException(McrawStatus.OPEN_FAILED, "Unable to open ParcelFileDescriptor for $uri")
-        return pfd.use { descriptor ->
-            open(descriptor)
+        val fdFailure: McrawException = try {
+            return pfd.use { descriptor ->
+                open(descriptor)
+            }
+        } catch (ex: McrawException) {
+            if (ex.status != McrawStatus.OPEN_FAILED || cacheDir == null) {
+                throw ex
+            }
+            ex
         }
+
+        // Android Scoped Storage / FUSE / SELinux can reject reopening /proc/self/fd/<fd> by path.
+        // Fall back to staging into app-private cacheDir (reused across probe + export) and open
+        // by real filesystem path without requiring any broad storage permissions.
+        Log.w(TAG, "Direct FD open failed (${fdFailure.message}); staging .mcraw into private cache")
+        val stagedFile = stageUriToCache(contentResolver, uri, cacheDir)
+        return openPath(stagedFile.absolutePath)
     }
 
     @Throws(McrawException::class)
@@ -134,6 +157,106 @@ class McrawNativeReader : Closeable {
         }
         return getContainerInfo()
     }
+
+    @Throws(McrawException::class)
+    fun openPath(filePath: String): McrawContainerInfo {
+        ensureHandle()
+        val statusCode = nativeOpenPath(nativeHandle, filePath)
+        val status = McrawStatus.fromCode(statusCode)
+        if (status != McrawStatus.OK) {
+            throw McrawException(status, nativeGetLastError(nativeHandle))
+        }
+        return getContainerInfo()
+    }
+
+    private fun stageUriToCache(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        cacheDir: File,
+    ): File {
+        val stageDir = File(cacheDir, STAGED_DIR_NAME).apply { mkdirs() }
+        val activeFile = File(stageDir, STAGED_FILE_NAME)
+        val metaFile = File(stageDir, STAGED_META_NAME)
+        val expectedSize = queryFileSize(contentResolver, uri)
+        val uriString = uri.toString()
+
+        // Reuse the staged file if it already matches this URI and size (e.g., probe -> export).
+        if (activeFile.exists() && activeFile.length() > 0L && metaFile.exists()) {
+            val lines = runCatching { metaFile.readLines() }.getOrDefault(emptyList())
+            val cachedUri = lines.getOrNull(0)
+            val cachedSize = lines.getOrNull(1)?.toLongOrNull() ?: -1L
+            if (cachedUri == uriString && (expectedSize <= 0L || (cachedSize == expectedSize && activeFile.length() == expectedSize))) {
+                Log.i(TAG, "Reusing staged .mcraw (${activeFile.length()} bytes)")
+                return activeFile
+            }
+        }
+
+        // Check free disk space before copying.
+        if (expectedSize > 0L) {
+            val availableBytes = runCatching { StatFs(stageDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+            val requiredBytes = expectedSize + MIN_FREE_HEADROOM_BYTES
+            if (availableBytes < requiredBytes) {
+                val needMb = requiredBytes / (1024L * 1024L)
+                val availMb = availableBytes / (1024L * 1024L)
+                throw McrawException(
+                    McrawStatus.OPEN_FAILED,
+                    "Android blocked direct .mcraw access and not enough free cache space to stage clip " +
+                        "(need ${needMb} MB, have ${availMb} MB)."
+                )
+            }
+        }
+
+        // Remove previous staged clip before writing the new one.
+        activeFile.delete()
+        metaFile.delete()
+        val tempFile = File(stageDir, "$STAGED_FILE_NAME.tmp")
+        tempFile.delete()
+
+        val input = contentResolver.openInputStream(uri)
+            ?: throw McrawException(McrawStatus.OPEN_FAILED, "Unable to read .mcraw stream for $uri")
+
+        try {
+            input.use { src ->
+                FileOutputStream(tempFile).use { dst ->
+                    val buffer = ByteArray(STAGE_BUFFER_BYTES)
+                    while (true) {
+                        val read = src.read(buffer)
+                        if (read <= 0) break
+                        dst.write(buffer, 0, read)
+                    }
+                    dst.flush()
+                }
+            }
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw McrawException(
+                McrawStatus.OPEN_FAILED,
+                "Failed to copy .mcraw into app cache: ${t.message ?: t::class.java.simpleName}"
+            )
+        }
+
+        if (tempFile.length() <= 0L) {
+            tempFile.delete()
+            throw McrawException(McrawStatus.OPEN_FAILED, "Selected .mcraw file is empty (0 bytes)")
+        }
+
+        if (!tempFile.renameTo(activeFile)) {
+            tempFile.copyTo(activeFile, overwrite = true)
+            tempFile.delete()
+        }
+        runCatching {
+            metaFile.writeText("$uriString\n${activeFile.length()}")
+        }
+        Log.i(TAG, "Staged .mcraw into ${activeFile.absolutePath} (${activeFile.length()} bytes)")
+        return activeFile
+    }
+
+    private fun queryFileSize(contentResolver: ContentResolver, uri: Uri): Long =
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
 
     @Throws(McrawException::class)
     fun getContainerInfo(): McrawContainerInfo {
@@ -323,6 +446,7 @@ class McrawNativeReader : Closeable {
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeOpenFd(handle: Long, fd: Int): Int
+    private external fun nativeOpenPath(handle: Long, path: String): Int
     private external fun nativeClose(handle: Long)
     private external fun nativeGetLastError(handle: Long): String
     private external fun nativeGetContainerInfo(
@@ -353,6 +477,22 @@ class McrawNativeReader : Closeable {
     ): Int
 
     companion object {
+        private const val TAG = "McrawNativeReader"
+        private const val STAGED_DIR_NAME = "mcraw_staged"
+        private const val STAGED_FILE_NAME = "active.mcraw"
+        private const val STAGED_META_NAME = "active.meta"
+        private const val STAGE_BUFFER_BYTES = 1024 * 1024
+        private const val MIN_FREE_HEADROOM_BYTES = 64L * 1024L * 1024L
+
+        fun clearStagedCache(cacheDir: File) {
+            runCatching {
+                val stageDir = File(cacheDir, STAGED_DIR_NAME)
+                if (stageDir.exists()) {
+                    stageDir.deleteRecursively()
+                }
+            }
+        }
+
         init {
             System.loadLibrary("rawcine_engine")
         }

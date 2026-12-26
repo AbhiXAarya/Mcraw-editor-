@@ -11,6 +11,7 @@ import com.example.nativebridge.McrawContainerInfo
 import com.example.nativebridge.McrawFrameInfo
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class RenderSettings(
     val targetGamut: TargetGamut = TargetGamut.ARRI_WIDE_GAMUT_3,
@@ -18,19 +19,55 @@ data class RenderSettings(
     val highlightRecoveryEnabled: Boolean = true,
     val highlightRecoveryStrength: Float = 0.85f,
     val denoiseEnabled: Boolean = true,
-    val denoiseStrength: Float = 0.45f,
+    val lumaDenoiseEnabled: Boolean = true,
+    val lumaDenoiseStrength: Float = 0.40f,
+    val chromaDenoiseEnabled: Boolean = true,
+    val chromaDenoiseStrength: Float = 0.65f,
+    val temporalDenoiseEnabled: Boolean = false,
+    val temporalDenoiseStrength: Float = 0.55f,
+    /**
+     * Controls temporal window size & motion rejection threshold:
+     *   0.00..0.33 -> 4 frames (3 prev + current, max noise reduction)
+     *   0.34..0.66 -> 3 frames (2 prev + current, balanced)
+     *   0.67..1.00 -> 2 frames (1 prev + current, sharpest with more noise)
+     */
+    val temporalSharpness: Float = 0.35f,
     val exposureOffsetEv: Float = 0f,
     val dcpProfile: DcpProfile? = null,
     val cubeLut: CubeLut3D? = null,
     val lutIntensity: Float = 1.0f,
-)
+    /** True only during interactive editor preview for display-referred tone curve. Always false on export. */
+    val previewViewTransform: Boolean = false,
+) {
+    val activeTemporalPrevFrames: Int
+        get() = if (!denoiseEnabled || !temporalDenoiseEnabled || temporalDenoiseStrength <= 0.001f) {
+            0
+        } else {
+            temporalPrevFramesForSharpness(temporalSharpness)
+        }
+
+    val activeTemporalTotalFrames: Int
+        get() = activeTemporalPrevFrames + 1
+
+    companion object {
+        const val MAX_TEMPORAL_PREV_FRAMES = 3
+        const val RING_SIZE = MAX_TEMPORAL_PREV_FRAMES + 1
+
+        fun temporalPrevFramesForSharpness(sharpness: Float): Int = when {
+            sharpness.coerceIn(0f, 1f) < 0.34f -> 3 // 4-frame window (max clean)
+            sharpness.coerceIn(0f, 1f) < 0.67f -> 2 // 3-frame window (balanced)
+            else -> 1                               // 2-frame window (sharpest, more noise)
+        }
+    }
+}
 
 /**
  * Two-pass OpenGL ES 3.2 GPU pipeline:
  *   Pass 1 (`raw_pipeline.frag`): lossless GL_R16UI Bayer -> highlight reconstruction ->
- *       Malvar-He-Cutler 5x5 demosaic -> linear Wide Gamut (AWG3 / Rec.2020 / DWG) RGBA16F FBO.
+ *       Malvar-He-Cutler 5x5 demosaic -> linear Wide Gamut (AWG3 / Rec.2020 / DWG) RGBA16F ring FBO.
  *   Pass 2 (`stabilize_warp.frag`): rolling-shutter homography + lens distortion + Catmull-Rom
- *       linear resampling -> ISO/NoiseProfile-adaptive YCbCr denoise -> LogC3 / S-Log3 / HLG.
+ *       linear resampling -> multi-frame Temporal NR (2..4 frames driven by sharpness) ->
+ *       independent Luminance & Chroma bilateral NR -> LogC3 / S-Log3 / HLG -> optional 3D LUT.
  *
  * Must be created, invoked, and closed on the thread owning the active EGLContext.
  */
@@ -41,8 +78,12 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var emptyVao = 0
 
     private var rawBayerTexId = 0
-    private var linearFboTexId = 0
-    private var linearFboId = 0
+    private val linearFboTexIds = IntArray(RenderSettings.RING_SIZE)
+    private val linearFboIds = IntArray(RenderSettings.RING_SIZE)
+    private var allocatedRingCount = 0
+    private var ringWriteIndex = 0
+    private var temporalHistoryCount = 0
+
     private val uploadPboIds = IntArray(2)
     private var pboIndex = 0
     private var pboSizeBytes = 0
@@ -74,10 +115,19 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var uWarpPrincipalPoint = -1
     private var uWarpDistortion = -1
     private var uWarpDenoiseEnabled = -1
-    private var uWarpDenoiseStrength = -1
+    private var uWarpLumaDenoiseStrength = -1
+    private var uWarpChromaDenoiseStrength = -1
     private var uWarpNoiseSigmaLuma = -1
     private var uWarpNoiseSigmaChroma = -1
+    private var uWarpTemporalEnabled = -1
+    private var uWarpTemporalPrevCount = -1
+    private var uWarpTemporalStrength = -1
+    private var uWarpTemporalSharpness = -1
+    private var uWarpPrevFrame0 = -1
+    private var uWarpPrevFrame1 = -1
+    private var uWarpPrevFrame2 = -1
     private var uWarpLogCurve = -1
+    private var uWarpPreviewViewTransform = -1
     private var uWarpLut3dEnabled = -1
     private var uWarpLut3dTex = -1
     private var uWarpLut3dSize = -1
@@ -85,10 +135,11 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var uWarpLut3dDomainMax = -1
     private var uWarpLut3dIntensity = -1
 
-    // Optional 3D texture objects for DCP HSV Look/HueSat table & .cube 3D LUT
+    // Optional 3D texture objects for DCP HSV Look/HueSat table & .cube 3D LUT + dummy 2D fallback
     private var dcpHsvTexId = 0
     private var lut3dTexId = 0
     private var dummy3dTexId = 0
+    private var dummy2dTexId = 0
     private var uploadedDcpRef: DcpHsvTable? = null
     private var uploadedLutRef: CubeLut3D? = null
 
@@ -97,7 +148,7 @@ class RawGlPipeline(private val context: Context) : Closeable {
         count = 1,
     )
 
-    fun initialize(width: Int, height: Int) {
+    fun initialize(width: Int, height: Int, allocateTemporalHistory: Boolean = false) {
         require(width > 0 && height > 0) { "Invalid GL pipeline dimensions: ${width}x${height}" }
 
         val vertSrc = loadRawString(R.raw.fullscreen_quad)
@@ -113,13 +164,37 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glGenVertexArrays(1, vaoArr, 0)
         emptyVao = vaoArr[0]
 
-        allocateTexturesAndFbo(width, height)
-        allocateDummy3dTexture()
+        val ringCount = if (allocateTemporalHistory) RenderSettings.RING_SIZE else 1
+        allocateTexturesAndFbo(width, height, ringCount)
+        allocateDummyTextures()
+    }
+
+    fun resetTemporalHistory() {
+        ringWriteIndex = 0
+        temporalHistoryCount = 0
+    }
+
+    /**
+     * Executes only Pass 1 (`raw_pipeline.frag`) and stores the linear Wide Gamut frame inside
+     * the temporal history ring buffer. Used by live preview to seed previous frames fast
+     * before drawing the target frame with Pass 2.
+     */
+    fun pushTemporalFrameOnly(
+        rawBayerBuffer: ByteBuffer,
+        containerInfo: McrawContainerInfo,
+        frameInfo: McrawFrameInfo,
+        settings: RenderSettings,
+    ) {
+        check(rawProgram != 0) { "RawGlPipeline not initialized" }
+        ensureStorageFor(frameInfo.width, frameInfo.height, needTemporalRing = true)
+        val currSlot = ringWriteIndex
+        runPass1(rawBayerBuffer, containerInfo, frameInfo, settings, linearFboIds[currSlot])
+        advanceRing()
     }
 
     /**
      * Executes both GPU passes and draws the stabilized, denoised, Wide Gamut + Log frame
-     * into the currently bound output framebuffer (typically an EGLSurface for 10-bit HEVC).
+     * into the currently bound output framebuffer (EGLSurface for HEVC export or offscreen preview).
      */
     fun renderFrame(
         rawBayerBuffer: ByteBuffer,
@@ -131,11 +206,129 @@ class RawGlPipeline(private val context: Context) : Closeable {
         outputHeight: Int,
     ) {
         check(rawProgram != 0 && warpProgram != 0) { "RawGlPipeline not initialized" }
-        if (frameInfo.width != allocatedWidth || frameInfo.height != allocatedHeight) {
-            allocateTexturesAndFbo(frameInfo.width, frameInfo.height)
+        val needTemporalRing = settings.activeTemporalPrevFrames > 0
+        ensureStorageFor(frameInfo.width, frameInfo.height, needTemporalRing = needTemporalRing)
+
+        val currSlot = ringWriteIndex
+        val activeLut = settings.cubeLut
+        if (activeLut != uploadedLutRef) {
+            uploadCubeLut(activeLut)
+            uploadedLutRef = activeLut
         }
 
-        // Upload 16-bit Bayer sensor plane via double-buffered PBO for non-blocking DMA transfer
+        // ----------------- Pass 1: RAW -> Linear Wide Gamut RGBA16F -----------------
+        runPass1(rawBayerBuffer, containerInfo, frameInfo, settings, linearFboIds[currSlot])
+
+        // ---- Pass 2: Rolling-Shutter Warp + Lens + Temporal + Spatial NR + Log/HDR ----
+        GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, 0)
+        GLES32.glViewport(0, 0, outputWidth, outputHeight)
+        GLES32.glUseProgram(warpProgram)
+
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE0)
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, linearFboTexIds[currSlot])
+        GLES32.glUniform1i(uWarpLinearTex, 0)
+        GLES32.glUniform2i(uWarpImageSize, frameInfo.width, frameInfo.height)
+
+        if (warpData != null && warpData.rowCount > 0) {
+            val count = warpData.rowCount.coerceAtMost(MAX_ROW_BANDS)
+            val colMajorMatrices = ColorScience.rowMajorMatricesToColMajor(warpData.rowMatrices, count)
+            GLES32.glUniform1i(uWarpRowCount, count)
+            GLES32.glUniformMatrix3fv(uWarpRowMatrices, count, false, colMajorMatrices, 0)
+            GLES32.glUniform1f(uWarpCropScale, warpData.cropScale)
+            GLES32.glUniform2f(uWarpFocalLength, warpData.lens.fx, warpData.lens.fy)
+            GLES32.glUniform2f(uWarpPrincipalPoint, warpData.lens.cx, warpData.lens.cy)
+            GLES32.glUniform4f(
+                uWarpDistortion,
+                warpData.lens.k1,
+                warpData.lens.k2,
+                warpData.lens.k3,
+                warpData.lens.k4,
+            )
+        } else {
+            GLES32.glUniform1i(uWarpRowCount, 1)
+            GLES32.glUniformMatrix3fv(uWarpRowMatrices, 1, false, identityWarpColMajor, 0)
+            GLES32.glUniform1f(uWarpCropScale, 1.0f)
+            GLES32.glUniform2f(uWarpFocalLength, frameInfo.width.toFloat(), frameInfo.height.toFloat())
+            GLES32.glUniform2f(uWarpPrincipalPoint, frameInfo.width * 0.5f, frameInfo.height * 0.5f)
+            GLES32.glUniform4f(uWarpDistortion, 0f, 0f, 0f, 0f)
+        }
+
+        val noiseSigmas = ColorScience.estimateNoiseSigmas(frameInfo.noiseProfile, frameInfo.iso)
+        val lumaStrength = if (settings.lumaDenoiseEnabled) settings.lumaDenoiseStrength.coerceIn(0f, 1f) else 0f
+        val chromaStrength = if (settings.chromaDenoiseEnabled) settings.chromaDenoiseStrength.coerceIn(0f, 1f) else 0f
+        val allowedPrev = settings.activeTemporalPrevFrames
+        val effectivePrevCount = if (needTemporalRing) {
+            minOf(allowedPrev, temporalHistoryCount, allocatedRingCount - 1).coerceAtLeast(0)
+        } else {
+            0
+        }
+
+        GLES32.glUniform1i(uWarpDenoiseEnabled, if (settings.denoiseEnabled) 1 else 0)
+        GLES32.glUniform1f(uWarpLumaDenoiseStrength, lumaStrength)
+        GLES32.glUniform1f(uWarpChromaDenoiseStrength, chromaStrength)
+        GLES32.glUniform1f(uWarpNoiseSigmaLuma, noiseSigmas.lumaSigma)
+        GLES32.glUniform1f(uWarpNoiseSigmaChroma, noiseSigmas.chromaSigma)
+
+        GLES32.glUniform1i(uWarpTemporalEnabled, if (effectivePrevCount > 0) 1 else 0)
+        GLES32.glUniform1i(uWarpTemporalPrevCount, effectivePrevCount)
+        GLES32.glUniform1f(uWarpTemporalStrength, settings.temporalDenoiseStrength.coerceIn(0f, 1f))
+        GLES32.glUniform1f(uWarpTemporalSharpness, settings.temporalSharpness.coerceIn(0f, 1f))
+
+        // Bind previous linear RGBA16F frames onto units 2, 3, 4
+        val prevUniforms = intArrayOf(uWarpPrevFrame0, uWarpPrevFrame1, uWarpPrevFrame2)
+        for (age in 0 until RenderSettings.MAX_TEMPORAL_PREV_FRAMES) {
+            val unit = 2 + age
+            GLES32.glActiveTexture(GLES32.GL_TEXTURE0 + unit)
+            val texId = if (age < effectivePrevCount && allocatedRingCount > 1) {
+                val prevSlot = (currSlot - (age + 1) + allocatedRingCount) % allocatedRingCount
+                linearFboTexIds[prevSlot]
+            } else {
+                dummy2dTexId
+            }
+            GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, texId)
+            GLES32.glUniform1i(prevUniforms[age], unit)
+        }
+
+        GLES32.glUniform1i(uWarpLogCurve, settings.logCurve.shaderId)
+        GLES32.glUniform1i(uWarpPreviewViewTransform, if (settings.previewViewTransform) 1 else 0)
+
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE1)
+        if (activeLut != null && lut3dTexId != 0 && settings.lutIntensity > 0.001f) {
+            GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, lut3dTexId)
+            GLES32.glUniform1i(uWarpLut3dEnabled, 1)
+            GLES32.glUniform1f(uWarpLut3dSize, activeLut.size.toFloat())
+            GLES32.glUniform3fv(uWarpLut3dDomainMin, 1, activeLut.domainMin, 0)
+            GLES32.glUniform3fv(uWarpLut3dDomainMax, 1, activeLut.domainMax, 0)
+            GLES32.glUniform1f(uWarpLut3dIntensity, settings.lutIntensity.coerceIn(0f, 1f))
+        } else {
+            GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, dummy3dTexId)
+            GLES32.glUniform1i(uWarpLut3dEnabled, 0)
+            GLES32.glUniform1f(uWarpLut3dSize, 1f)
+            GLES32.glUniform3f(uWarpLut3dDomainMin, 0f, 0f, 0f)
+            GLES32.glUniform3f(uWarpLut3dDomainMax, 1f, 1f, 1f)
+            GLES32.glUniform1f(uWarpLut3dIntensity, 0f)
+        }
+        GLES32.glUniform1i(uWarpLut3dTex, 1)
+
+        GLES32.glBindVertexArray(emptyVao)
+        GLES32.glDrawArrays(GLES32.GL_TRIANGLES, 0, 3)
+        GLES32.glBindVertexArray(0)
+        checkGlError("renderFrame")
+
+        if (needTemporalRing) {
+            advanceRing()
+        } else {
+            temporalHistoryCount = 0
+        }
+    }
+
+    private fun runPass1(
+        rawBayerBuffer: ByteBuffer,
+        containerInfo: McrawContainerInfo,
+        frameInfo: McrawFrameInfo,
+        settings: RenderSettings,
+        targetFboId: Int,
+    ) {
         val frameBytes = frameInfo.width * frameInfo.height * 2
         val currentPbo = uploadPboIds[pboIndex]
         pboIndex = (pboIndex + 1) and 1
@@ -172,7 +365,6 @@ class RawGlPipeline(private val context: Context) : Closeable {
         )
         GLES32.glBindBuffer(GLES30.GL_PIXEL_UNPACK_BUFFER, 0)
 
-        // Prefer DCP profile color/forward matrices over container defaults when present
         val dcp = settings.dcpProfile
         val effectiveForward = dcp?.preferredForwardMatrix ?: containerInfo.forwardMatrix2
         val effectiveColor = dcp?.preferredColorMatrix ?: containerInfo.colorMatrix2
@@ -185,22 +377,13 @@ class RawGlPipeline(private val context: Context) : Closeable {
             frameInfo.baselineExposureEv + settings.exposureOffsetEv
         )
 
-        // Upload optional DCP 3D HSV Look/HueSat table once when reference changes
         val activeDcpTable = dcp?.activeHsvTable
         if (activeDcpTable != uploadedDcpRef) {
             uploadDcpHsvTable(activeDcpTable)
             uploadedDcpRef = activeDcpTable
         }
 
-        // Upload optional .cube 3D LUT once when reference changes
-        val activeLut = settings.cubeLut
-        if (activeLut != uploadedLutRef) {
-            uploadCubeLut(activeLut)
-            uploadedLutRef = activeLut
-        }
-
-        // ----------------- Pass 1: RAW -> Linear Wide Gamut RGBA16F -----------------
-        GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, linearFboId)
+        GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, targetFboId)
         GLES32.glViewport(0, 0, frameInfo.width, frameInfo.height)
         GLES32.glUseProgram(rawProgram)
 
@@ -239,77 +422,28 @@ class RawGlPipeline(private val context: Context) : Closeable {
 
         GLES32.glBindVertexArray(emptyVao)
         GLES32.glDrawArrays(GLES32.GL_TRIANGLES, 0, 3)
-
-        // ---- Pass 2: Rolling-Shutter Warp + Lens + Denoise + LogC3/S-Log3/HLG ----
-        GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, 0)
-        GLES32.glViewport(0, 0, outputWidth, outputHeight)
-        GLES32.glUseProgram(warpProgram)
-
-        GLES32.glActiveTexture(GLES32.GL_TEXTURE0)
-        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, linearFboTexId)
-        GLES32.glUniform1i(uWarpLinearTex, 0)
-        GLES32.glUniform2i(uWarpImageSize, frameInfo.width, frameInfo.height)
-
-        if (warpData != null && warpData.rowCount > 0) {
-            val count = warpData.rowCount.coerceAtMost(MAX_ROW_BANDS)
-            val colMajorMatrices = ColorScience.rowMajorMatricesToColMajor(warpData.rowMatrices, count)
-            GLES32.glUniform1i(uWarpRowCount, count)
-            GLES32.glUniformMatrix3fv(uWarpRowMatrices, count, false, colMajorMatrices, 0)
-            GLES32.glUniform1f(uWarpCropScale, warpData.cropScale)
-            GLES32.glUniform2f(uWarpFocalLength, warpData.lens.fx, warpData.lens.fy)
-            GLES32.glUniform2f(uWarpPrincipalPoint, warpData.lens.cx, warpData.lens.cy)
-            GLES32.glUniform4f(
-                uWarpDistortion,
-                warpData.lens.k1,
-                warpData.lens.k2,
-                warpData.lens.k3,
-                warpData.lens.k4,
-            )
-        } else {
-            GLES32.glUniform1i(uWarpRowCount, 1)
-            GLES32.glUniformMatrix3fv(uWarpRowMatrices, 1, false, identityWarpColMajor, 0)
-            GLES32.glUniform1f(uWarpCropScale, 1.0f)
-            GLES32.glUniform2f(uWarpFocalLength, frameInfo.width.toFloat(), frameInfo.height.toFloat())
-            GLES32.glUniform2f(uWarpPrincipalPoint, frameInfo.width * 0.5f, frameInfo.height * 0.5f)
-            GLES32.glUniform4f(uWarpDistortion, 0f, 0f, 0f, 0f)
-        }
-
-        val noiseSigmas = ColorScience.estimateNoiseSigmas(frameInfo.noiseProfile, frameInfo.iso)
-        GLES32.glUniform1i(uWarpDenoiseEnabled, if (settings.denoiseEnabled) 1 else 0)
-        GLES32.glUniform1f(uWarpDenoiseStrength, settings.denoiseStrength.coerceIn(0f, 1f))
-        GLES32.glUniform1f(uWarpNoiseSigmaLuma, noiseSigmas.lumaSigma)
-        GLES32.glUniform1f(uWarpNoiseSigmaChroma, noiseSigmas.chromaSigma)
-        GLES32.glUniform1i(uWarpLogCurve, settings.logCurve.shaderId)
-
-        GLES32.glActiveTexture(GLES32.GL_TEXTURE1)
-        if (activeLut != null && lut3dTexId != 0 && settings.lutIntensity > 0.001f) {
-            GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, lut3dTexId)
-            GLES32.glUniform1i(uWarpLut3dEnabled, 1)
-            GLES32.glUniform1f(uWarpLut3dSize, activeLut.size.toFloat())
-            GLES32.glUniform3fv(uWarpLut3dDomainMin, 1, activeLut.domainMin, 0)
-            GLES32.glUniform3fv(uWarpLut3dDomainMax, 1, activeLut.domainMax, 0)
-            GLES32.glUniform1f(uWarpLut3dIntensity, settings.lutIntensity.coerceIn(0f, 1f))
-        } else {
-            GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, dummy3dTexId)
-            GLES32.glUniform1i(uWarpLut3dEnabled, 0)
-            GLES32.glUniform1f(uWarpLut3dSize, 1f)
-            GLES32.glUniform3f(uWarpLut3dDomainMin, 0f, 0f, 0f)
-            GLES32.glUniform3f(uWarpLut3dDomainMax, 1f, 1f, 1f)
-            GLES32.glUniform1f(uWarpLut3dIntensity, 0f)
-        }
-        GLES32.glUniform1i(uWarpLut3dTex, 1)
-
-        GLES32.glDrawArrays(GLES32.GL_TRIANGLES, 0, 3)
         GLES32.glBindVertexArray(0)
-        checkGlError("renderFrame")
+    }
+
+    private fun advanceRing() {
+        if (allocatedRingCount <= 1) {
+            ringWriteIndex = 0
+            temporalHistoryCount = 0
+            return
+        }
+        ringWriteIndex = (ringWriteIndex + 1) % allocatedRingCount
+        temporalHistoryCount = (temporalHistoryCount + 1).coerceAtMost(allocatedRingCount - 1)
+    }
+
+    private fun ensureStorageFor(width: Int, height: Int, needTemporalRing: Boolean) {
+        val requiredRing = if (needTemporalRing) RenderSettings.RING_SIZE else 1
+        if (width != allocatedWidth || height != allocatedHeight || requiredRing > allocatedRingCount) {
+            allocateTexturesAndFbo(width, height, requiredRing)
+        }
     }
 
     override fun close() {
-        if (uploadPboIds[0] != 0 || uploadPboIds[1] != 0) {
-            GLES32.glDeleteBuffers(2, uploadPboIds, 0)
-            uploadPboIds[0] = 0
-            uploadPboIds[1] = 0
-        }
+        releaseFrameStorage()
         if (dcpHsvTexId != 0) {
             GLES32.glDeleteTextures(1, intArrayOf(dcpHsvTexId), 0)
             dcpHsvTexId = 0
@@ -322,17 +456,9 @@ class RawGlPipeline(private val context: Context) : Closeable {
             GLES32.glDeleteTextures(1, intArrayOf(dummy3dTexId), 0)
             dummy3dTexId = 0
         }
-        if (linearFboId != 0) {
-            GLES32.glDeleteFramebuffers(1, intArrayOf(linearFboId), 0)
-            linearFboId = 0
-        }
-        if (linearFboTexId != 0) {
-            GLES32.glDeleteTextures(1, intArrayOf(linearFboTexId), 0)
-            linearFboTexId = 0
-        }
-        if (rawBayerTexId != 0) {
-            GLES32.glDeleteTextures(1, intArrayOf(rawBayerTexId), 0)
-            rawBayerTexId = 0
+        if (dummy2dTexId != 0) {
+            GLES32.glDeleteTextures(1, intArrayOf(dummy2dTexId), 0)
+            dummy2dTexId = 0
         }
         if (emptyVao != 0) {
             GLES32.glDeleteVertexArrays(1, intArrayOf(emptyVao), 0)
@@ -348,15 +474,33 @@ class RawGlPipeline(private val context: Context) : Closeable {
         }
     }
 
-    private fun allocateTexturesAndFbo(width: Int, height: Int) {
+    private fun releaseFrameStorage() {
         if (uploadPboIds[0] != 0 || uploadPboIds[1] != 0) {
             GLES32.glDeleteBuffers(2, uploadPboIds, 0)
             uploadPboIds[0] = 0
             uploadPboIds[1] = 0
         }
-        if (rawBayerTexId != 0) GLES32.glDeleteTextures(1, intArrayOf(rawBayerTexId), 0)
-        if (linearFboTexId != 0) GLES32.glDeleteTextures(1, intArrayOf(linearFboTexId), 0)
-        if (linearFboId != 0) GLES32.glDeleteFramebuffers(1, intArrayOf(linearFboId), 0)
+        for (i in 0 until RenderSettings.RING_SIZE) {
+            if (linearFboIds[i] != 0) {
+                GLES32.glDeleteFramebuffers(1, intArrayOf(linearFboIds[i]), 0)
+                linearFboIds[i] = 0
+            }
+            if (linearFboTexIds[i] != 0) {
+                GLES32.glDeleteTextures(1, intArrayOf(linearFboTexIds[i]), 0)
+                linearFboTexIds[i] = 0
+            }
+        }
+        if (rawBayerTexId != 0) {
+            GLES32.glDeleteTextures(1, intArrayOf(rawBayerTexId), 0)
+            rawBayerTexId = 0
+        }
+        allocatedRingCount = 0
+        ringWriteIndex = 0
+        temporalHistoryCount = 0
+    }
+
+    private fun allocateTexturesAndFbo(width: Int, height: Int, ringCount: Int) {
+        releaseFrameStorage()
 
         pboSizeBytes = width * height * 2
         GLES32.glGenBuffers(2, uploadPboIds, 0)
@@ -367,12 +511,9 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glBindBuffer(GLES30.GL_PIXEL_UNPACK_BUFFER, 0)
         pboIndex = 0
 
-        val texIds = IntArray(2)
-        GLES32.glGenTextures(2, texIds, 0)
-        rawBayerTexId = texIds[0]
-        linearFboTexId = texIds[1]
-
-        // Lossless 16-bit integer Bayer texture (must use NEAREST filtering)
+        val bayerArr = IntArray(1)
+        GLES32.glGenTextures(1, bayerArr, 0)
+        rawBayerTexId = bayerArr[0]
         GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, rawBayerTexId)
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_NEAREST)
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MAG_FILTER, GLES32.GL_NEAREST)
@@ -380,33 +521,43 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_T, GLES32.GL_CLAMP_TO_EDGE)
         GLES32.glTexStorage2D(GLES32.GL_TEXTURE_2D, 1, GLES30.GL_R16UI, width, height)
 
-        // Intermediate linear RGBA16F texture (high-precision scene-referred working buffer)
-        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, linearFboTexId)
-        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_LINEAR)
-        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MAG_FILTER, GLES32.GL_LINEAR)
-        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_S, GLES32.GL_CLAMP_TO_EDGE)
-        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_T, GLES32.GL_CLAMP_TO_EDGE)
-        GLES32.glTexStorage2D(GLES32.GL_TEXTURE_2D, 1, GLES30.GL_RGBA16F, width, height)
+        val safeCount = ringCount.coerceIn(1, RenderSettings.RING_SIZE)
+        val ringTexIds = IntArray(safeCount)
+        val ringFboIds = IntArray(safeCount)
+        GLES32.glGenTextures(safeCount, ringTexIds, 0)
+        GLES32.glGenFramebuffers(safeCount, ringFboIds, 0)
 
-        val fboArr = IntArray(1)
-        GLES32.glGenFramebuffers(1, fboArr, 0)
-        linearFboId = fboArr[0]
-        GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, linearFboId)
-        GLES32.glFramebufferTexture2D(
-            GLES32.GL_FRAMEBUFFER,
-            GLES32.GL_COLOR_ATTACHMENT0,
-            GLES32.GL_TEXTURE_2D,
-            linearFboTexId,
-            0,
-        )
-        val status = GLES32.glCheckFramebufferStatus(GLES32.GL_FRAMEBUFFER)
-        check(status == GLES32.GL_FRAMEBUFFER_COMPLETE) {
-            "RGBA16F intermediate FBO incomplete: 0x${Integer.toHexString(status)}"
+        for (i in 0 until safeCount) {
+            linearFboTexIds[i] = ringTexIds[i]
+            linearFboIds[i] = ringFboIds[i]
+
+            GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, ringTexIds[i])
+            GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_LINEAR)
+            GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MAG_FILTER, GLES32.GL_LINEAR)
+            GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_S, GLES32.GL_CLAMP_TO_EDGE)
+            GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_T, GLES32.GL_CLAMP_TO_EDGE)
+            GLES32.glTexStorage2D(GLES32.GL_TEXTURE_2D, 1, GLES30.GL_RGBA16F, width, height)
+
+            GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, ringFboIds[i])
+            GLES32.glFramebufferTexture2D(
+                GLES32.GL_FRAMEBUFFER,
+                GLES32.GL_COLOR_ATTACHMENT0,
+                GLES32.GL_TEXTURE_2D,
+                ringTexIds[i],
+                0,
+            )
+            val status = GLES32.glCheckFramebufferStatus(GLES32.GL_FRAMEBUFFER)
+            check(status == GLES32.GL_FRAMEBUFFER_COMPLETE) {
+                "RGBA16F intermediate FBO[$i] incomplete: 0x${Integer.toHexString(status)}"
+            }
         }
         GLES32.glBindFramebuffer(GLES32.GL_FRAMEBUFFER, 0)
 
+        allocatedRingCount = safeCount
         allocatedWidth = width
         allocatedHeight = height
+        ringWriteIndex = 0
+        temporalHistoryCount = 0
         checkGlError("allocateTexturesAndFbo")
     }
 
@@ -434,10 +585,19 @@ class RawGlPipeline(private val context: Context) : Closeable {
         uWarpPrincipalPoint = GLES32.glGetUniformLocation(warpProgram, "uPrincipalPoint")
         uWarpDistortion = GLES32.glGetUniformLocation(warpProgram, "uDistortion")
         uWarpDenoiseEnabled = GLES32.glGetUniformLocation(warpProgram, "uDenoiseEnabled")
-        uWarpDenoiseStrength = GLES32.glGetUniformLocation(warpProgram, "uDenoiseStrength")
+        uWarpLumaDenoiseStrength = GLES32.glGetUniformLocation(warpProgram, "uLumaDenoiseStrength")
+        uWarpChromaDenoiseStrength = GLES32.glGetUniformLocation(warpProgram, "uChromaDenoiseStrength")
         uWarpNoiseSigmaLuma = GLES32.glGetUniformLocation(warpProgram, "uNoiseSigmaLuma")
         uWarpNoiseSigmaChroma = GLES32.glGetUniformLocation(warpProgram, "uNoiseSigmaChroma")
+        uWarpTemporalEnabled = GLES32.glGetUniformLocation(warpProgram, "uTemporalEnabled")
+        uWarpTemporalPrevCount = GLES32.glGetUniformLocation(warpProgram, "uTemporalPrevCount")
+        uWarpTemporalStrength = GLES32.glGetUniformLocation(warpProgram, "uTemporalStrength")
+        uWarpTemporalSharpness = GLES32.glGetUniformLocation(warpProgram, "uTemporalSharpness")
+        uWarpPrevFrame0 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame0")
+        uWarpPrevFrame1 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame1")
+        uWarpPrevFrame2 = GLES32.glGetUniformLocation(warpProgram, "uPrevFrame2")
         uWarpLogCurve = GLES32.glGetUniformLocation(warpProgram, "uLogCurve")
+        uWarpPreviewViewTransform = GLES32.glGetUniformLocation(warpProgram, "uPreviewViewTransform")
         uWarpLut3dEnabled = GLES32.glGetUniformLocation(warpProgram, "uLut3dEnabled")
         uWarpLut3dTex = GLES32.glGetUniformLocation(warpProgram, "uLut3dTex")
         uWarpLut3dSize = GLES32.glGetUniformLocation(warpProgram, "uLut3dSize")
@@ -446,12 +606,14 @@ class RawGlPipeline(private val context: Context) : Closeable {
         uWarpLut3dIntensity = GLES32.glGetUniformLocation(warpProgram, "uLut3dIntensity")
     }
 
-    private fun allocateDummy3dTexture() {
-        val ids = IntArray(1)
-        GLES32.glGenTextures(1, ids, 0)
+    private fun allocateDummyTextures() {
+        val ids = IntArray(2)
+        GLES32.glGenTextures(2, ids, 0)
         dummy3dTexId = ids[0]
-        val buf = java.nio.ByteBuffer.allocateDirect(4 * 4)
-            .order(java.nio.ByteOrder.nativeOrder())
+        dummy2dTexId = ids[1]
+
+        val buf = ByteBuffer.allocateDirect(4 * 4)
+            .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
         buf.put(floatArrayOf(0f, 1f, 1f, 1f)).position(0)
         GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, dummy3dTexId)
@@ -464,6 +626,21 @@ class RawGlPipeline(private val context: Context) : Closeable {
             GLES32.GL_TEXTURE_3D, 0, GLES30.GL_RGBA16F,
             1, 1, 1, 0,
             GLES32.GL_RGBA, GLES32.GL_FLOAT, buf,
+        )
+
+        val buf2d = ByteBuffer.allocateDirect(4 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        buf2d.put(floatArrayOf(0f, 0f, 0f, 1f)).position(0)
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, dummy2dTexId)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_LINEAR)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MAG_FILTER, GLES32.GL_LINEAR)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_S, GLES32.GL_CLAMP_TO_EDGE)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_T, GLES32.GL_CLAMP_TO_EDGE)
+        GLES32.glTexImage2D(
+            GLES32.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F,
+            1, 1, 0,
+            GLES32.GL_RGBA, GLES32.GL_FLOAT, buf2d,
         )
     }
 
@@ -482,7 +659,6 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, dcpHsvTexId)
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_3D, GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_LINEAR)
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_3D, GLES32.GL_TEXTURE_MAG_FILTER, GLES32.GL_LINEAR)
-        // Hue axis wraps around 360 degrees; sat and val axes clamp cleanly
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_3D, GLES32.GL_TEXTURE_WRAP_S, GLES32.GL_REPEAT)
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_3D, GLES32.GL_TEXTURE_WRAP_T, GLES32.GL_CLAMP_TO_EDGE)
         GLES32.glTexParameteri(GLES32.GL_TEXTURE_3D, GLES32.GL_TEXTURE_WRAP_R, GLES32.GL_CLAMP_TO_EDGE)

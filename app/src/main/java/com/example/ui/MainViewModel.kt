@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -24,7 +25,11 @@ import com.example.pipeline.DeviceProfile
 import com.example.pipeline.DeviceProfileStore
 import com.example.pipeline.GcsvGyroData
 import com.example.pipeline.GcsvParser
+import com.example.pipeline.LibraryClipItem
 import com.example.pipeline.LogCurve
+import com.example.pipeline.McrawLibraryStore
+import com.example.pipeline.McrawPreviewRenderer
+import com.example.pipeline.RenderSettings
 import com.example.pipeline.TargetGamut
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +43,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
+enum class AppScreen {
+    LIBRARY,
+    EDITOR,
+}
+
 data class SelectedClip(
     val uri: Uri,
     val displayName: String,
@@ -46,16 +56,42 @@ data class SelectedClip(
 )
 
 data class MainUiState(
+    val currentScreen: AppScreen = AppScreen.LIBRARY,
+    // Folder library
+    val libraryFolderUri: Uri? = null,
+    val libraryFolderName: String? = null,
+    val libraryClips: List<LibraryClipItem> = emptyList(),
+    val isScanningLibrary: Boolean = false,
+    // Active clip & preview
     val selectedClip: SelectedClip? = null,
     val isInspectingClip: Boolean = false,
+    val previewBitmap: Bitmap? = null,
+    val previewFrameIndex: Int = 0,
+    val previewRec709View: Boolean = true,
+    val isRenderingPreview: Boolean = false,
+    val previewError: String? = null,
+    // Color & look pipeline
     val targetGamut: TargetGamut = TargetGamut.ARRI_WIDE_GAMUT_3,
     val logCurve: LogCurve = LogCurve.ARRI_LOG_C3,
     val highlightRecoveryEnabled: Boolean = true,
     val highlightRecoveryStrength: Float = 0.85f,
+    // Advanced Noise Reduction Engine
     val denoiseEnabled: Boolean = true,
-    val denoiseStrength: Float = 0.45f,
+    val lumaDenoiseEnabled: Boolean = true,
+    val lumaDenoiseStrength: Float = 0.40f,
+    val chromaDenoiseEnabled: Boolean = true,
+    val chromaDenoiseStrength: Float = 0.65f,
+    val temporalDenoiseEnabled: Boolean = false,
+    val temporalDenoiseStrength: Float = 0.55f,
+    val temporalSharpness: Float = 0.35f,
+    // Gyro stabilization
     val stabilizationEnabled: Boolean = true,
     val smoothness: Float = 0.55f,
+    val externalGcsv: GcsvGyroData? = null,
+    val isLoadingGcsv: Boolean = false,
+    val deviceProfile: DeviceProfile? = null,
+    val isLoadingDeviceProfile: Boolean = false,
+    // DCP & 3D LUT
     val dcpProfile: DcpProfile? = null,
     val defaultDcpProfile: DcpProfile? = null,
     val isLoadingDcp: Boolean = false,
@@ -64,10 +100,7 @@ data class MainUiState(
     val cubeLut: CubeLut3D? = null,
     val isLoadingLut: Boolean = false,
     val lutIntensity: Float = 1.0f,
-    val externalGcsv: GcsvGyroData? = null,
-    val isLoadingGcsv: Boolean = false,
-    val deviceProfile: DeviceProfile? = null,
-    val isLoadingDeviceProfile: Boolean = false,
+    // Export & capabilities
     val isExporting: Boolean = false,
     val exportProgress: ExportProgress? = null,
     val lastSummary: ExportSummary? = null,
@@ -76,15 +109,12 @@ data class MainUiState(
     val isDecoderLinked: Boolean = false,
     val gyroBackendName: String = "native_so3",
 ) {
-    /** True when the active DCP profile matches the saved default profile from Settings. */
     val isUsingDefaultDcp: Boolean
         get() = dcpProfile != null && defaultDcpProfile != null && dcpProfile === defaultDcpProfile
 
-    /** True when a loaded clip contains embedded MotionCam v6 gyro metadata. */
     val hasEmbeddedV6Gyro: Boolean
         get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount > 0
 
-    /** True only when a clip has loaded and contains no embedded MotionCam v6 gyro samples. */
     val isMissingEmbeddedGyro: Boolean
         get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount <= 0
 
@@ -98,6 +128,9 @@ data class MainUiState(
             !isExporting &&
             !isInspectingClip &&
             !isLoadingGcsv
+
+    val activeTemporalFrameWindow: Int
+        get() = RenderSettings.temporalPrevFramesForSharpness(temporalSharpness) + 1
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -105,13 +138,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    // Dedicated single-threaded dispatcher so EGLContext remains pinned to one OS thread
+    // Dedicated single-threaded dispatchers so EGLContexts stay pinned to one OS thread each.
     private val glExportExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "RawCineGlExport").apply { isDaemon = true }
     }
     private val glExportDispatcher = glExportExecutor.asCoroutineDispatcher()
 
+    private val glPreviewExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "RawCineGlPreview").apply { isDaemon = true }
+    }
+    private val glPreviewDispatcher = glPreviewExecutor.asCoroutineDispatcher()
+
     private var activeExportJob: Job? = null
+    private var activePreviewJob: Job? = null
 
     init {
         probeSystemCapabilities()
@@ -119,13 +158,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (savedProfile != null) {
             _uiState.update { it.copy(deviceProfile = savedProfile) }
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            val savedDcp = DefaultDcpStore.loadDefault(application)
-            if (savedDcp != null) {
+        val savedFolderUri = McrawLibraryStore.loadFolderUri(application)
+        val savedFolderName = McrawLibraryStore.loadFolderName(application)
+        if (savedFolderUri != null) {
+            _uiState.update {
+                it.copy(
+                    libraryFolderUri = savedFolderUri,
+                    libraryFolderName = savedFolderName,
+                )
+            }
+            refreshLibrary()
+        }
+        viewModelScope.launch {
+            val defaultDcp = withContext(Dispatchers.IO) {
+                DefaultDcpStore.loadDefault(application)
+            }
+            if (defaultDcp != null) {
                 _uiState.update { current ->
                     current.copy(
-                        defaultDcpProfile = savedDcp,
-                        dcpProfile = current.dcpProfile ?: savedDcp,
+                        defaultDcpProfile = defaultDcp,
+                        dcpProfile = current.dcpProfile ?: defaultDcp,
                     )
                 }
             }
@@ -133,8 +185,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun probeSystemCapabilities() {
-        viewModelScope.launch(Dispatchers.Default) {
-            val encoderCap = runCatching { HevcVideoEncoder.queryBestHevcEncoder() }.getOrNull()
+        viewModelScope.launch(Dispatchers.IO) {
+            val capability = runCatching { HevcVideoEncoder.queryBestHevcEncoder() }.getOrNull()
             val decoderLinked = runCatching {
                 McrawNativeReader().use { it.isDecoderLinked }
             }.getOrDefault(false)
@@ -144,7 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             _uiState.update {
                 it.copy(
-                    encoderCapability = encoderCap,
+                    encoderCapability = capability,
                     isDecoderLinked = decoderLinked,
                     gyroBackendName = gyroBackend,
                 )
@@ -152,14 +204,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onClipSelected(uri: Uri) {
+    // -----------------------------------------------------------------------
+    // Folder library & navigation
+    // -----------------------------------------------------------------------
+    fun onLibraryFolderSelected(treeUri: Uri) {
         val context = getApplication<Application>()
-        val displayName = queryDisplayName(context, uri) ?: "clip.mcraw"
+        val name = McrawLibraryStore.saveFolderUri(context, treeUri)
+        _uiState.update {
+            it.copy(
+                libraryFolderUri = treeUri,
+                libraryFolderName = name,
+                errorMessage = null,
+            )
+        }
+        refreshLibrary()
+    }
+
+    fun clearLibraryFolder() {
+        McrawLibraryStore.clearFolder(getApplication())
+        _uiState.update {
+            it.copy(
+                libraryFolderUri = null,
+                libraryFolderName = null,
+                libraryClips = emptyList(),
+            )
+        }
+    }
+
+    fun refreshLibrary() {
+        val folderUri = _uiState.value.libraryFolderUri ?: return
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isScanningLibrary = true) }
+        viewModelScope.launch {
+            val clips = withContext(Dispatchers.IO) {
+                McrawLibraryStore.scanMcrawClips(context, folderUri)
+            }
+            _uiState.update {
+                it.copy(
+                    libraryClips = clips,
+                    isScanningLibrary = false,
+                )
+            }
+        }
+    }
+
+    fun backToLibrary() {
+        if (_uiState.value.isExporting) {
+            _uiState.update { it.copy(errorMessage = "Cancel the active export before returning to the library.") }
+            return
+        }
+        activePreviewJob?.cancel()
+        activePreviewJob = null
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.LIBRARY,
+                errorMessage = null,
+                previewError = null,
+                isRenderingPreview = false,
+            )
+        }
+    }
+
+    fun onClipSelected(uri: Uri, knownDisplayName: String? = null) {
+        val context = getApplication<Application>()
+        val displayName = knownDisplayName ?: queryDisplayName(context, uri) ?: "clip.mcraw"
+
+        activePreviewJob?.cancel()
+        activePreviewJob = null
 
         _uiState.update {
             it.copy(
+                currentScreen = AppScreen.EDITOR,
                 selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null),
                 isInspectingClip = true,
+                previewBitmap = null,
+                previewFrameIndex = 0,
+                previewError = null,
+                isRenderingPreview = false,
                 dcpProfile = it.defaultDcpProfile,
                 externalGcsv = null,
                 errorMessage = null,
@@ -172,7 +293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     McrawNativeReader().use { reader ->
-                        reader.open(context.contentResolver, uri)
+                        reader.open(context.contentResolver, uri, context.cacheDir)
                     }
                 }
             }
@@ -189,6 +310,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         errorMessage = null,
                     )
                 }
+                refreshPreview()
             }.onFailure { err ->
                 val message = when (err) {
                     is McrawException -> err.message ?: "Failed to open .mcraw container"
@@ -210,30 +332,141 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Live GPU Frame Preview
+    // -----------------------------------------------------------------------
+    fun setPreviewFrameIndex(index: Int) {
+        val maxIdx = ((_uiState.value.selectedClip?.info?.frameCount ?: 1) - 1).coerceAtLeast(0)
+        _uiState.update { it.copy(previewFrameIndex = index.coerceIn(0, maxIdx)) }
+    }
+
+    fun togglePreviewViewMode() {
+        _uiState.update { it.copy(previewRec709View = !it.previewRec709View) }
+        refreshPreview()
+    }
+
+    fun refreshPreview() {
+        val snapshot = _uiState.value
+        val clip = snapshot.selectedClip ?: return
+        val info = clip.info ?: return
+        if (snapshot.isExporting) return
+
+        activePreviewJob?.cancel()
+        val settings = RenderSettings(
+            targetGamut = snapshot.targetGamut,
+            logCurve = snapshot.logCurve,
+            highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
+            highlightRecoveryStrength = snapshot.highlightRecoveryStrength,
+            denoiseEnabled = snapshot.denoiseEnabled,
+            lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
+            lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
+            chromaDenoiseEnabled = snapshot.chromaDenoiseEnabled,
+            chromaDenoiseStrength = snapshot.chromaDenoiseStrength,
+            temporalDenoiseEnabled = snapshot.temporalDenoiseEnabled,
+            temporalDenoiseStrength = snapshot.temporalDenoiseStrength,
+            temporalSharpness = snapshot.temporalSharpness,
+            dcpProfile = snapshot.dcpProfile,
+            cubeLut = snapshot.cubeLut,
+            lutIntensity = snapshot.lutIntensity,
+            previewViewTransform = snapshot.previewRec709View,
+        )
+        val safeIdx = snapshot.previewFrameIndex.coerceIn(0, (info.frameCount - 1).coerceAtLeast(0))
+
+        _uiState.update { it.copy(isRenderingPreview = true, previewError = null) }
+        activePreviewJob = viewModelScope.launch {
+            try {
+                val bitmap = withContext(glPreviewDispatcher) {
+                    McrawPreviewRenderer.renderFrameBitmap(
+                        context = getApplication(),
+                        clipUri = clip.uri,
+                        frameIndex = safeIdx,
+                        settings = settings,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        previewBitmap = bitmap,
+                        isRenderingPreview = false,
+                        previewError = null,
+                    )
+                }
+            } catch (_: CancellationException) {
+                // Superseded by a newer preview request.
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isRenderingPreview = false,
+                        previewError = t.message ?: "Preview render failed",
+                    )
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Color & Highlight Controls
+    // -----------------------------------------------------------------------
     fun selectGamut(gamut: TargetGamut) {
         _uiState.update { it.copy(targetGamut = gamut, errorMessage = null) }
+        refreshPreview()
     }
 
     fun selectLogCurve(curve: LogCurve) {
         _uiState.update { it.copy(logCurve = curve, errorMessage = null) }
+        refreshPreview()
     }
 
     fun setHighlightRecoveryEnabled(enabled: Boolean) {
         _uiState.update { it.copy(highlightRecoveryEnabled = enabled) }
+        refreshPreview()
     }
 
     fun setHighlightRecoveryStrength(strength: Float) {
         _uiState.update { it.copy(highlightRecoveryStrength = strength.coerceIn(0f, 1f)) }
     }
 
+    // -----------------------------------------------------------------------
+    // Advanced Noise Reduction Controls (Luminance / Chroma / Temporal + Sharpness)
+    // -----------------------------------------------------------------------
     fun setDenoiseEnabled(enabled: Boolean) {
         _uiState.update { it.copy(denoiseEnabled = enabled) }
+        refreshPreview()
     }
 
-    fun setDenoiseStrength(strength: Float) {
-        _uiState.update { it.copy(denoiseStrength = strength.coerceIn(0f, 1f)) }
+    fun setLumaDenoiseEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(lumaDenoiseEnabled = enabled) }
+        refreshPreview()
     }
 
+    fun setLumaDenoiseStrength(value: Float) {
+        _uiState.update { it.copy(lumaDenoiseStrength = value.coerceIn(0f, 1f)) }
+    }
+
+    fun setChromaDenoiseEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(chromaDenoiseEnabled = enabled) }
+        refreshPreview()
+    }
+
+    fun setChromaDenoiseStrength(value: Float) {
+        _uiState.update { it.copy(chromaDenoiseStrength = value.coerceIn(0f, 1f)) }
+    }
+
+    fun setTemporalDenoiseEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(temporalDenoiseEnabled = enabled) }
+        refreshPreview()
+    }
+
+    fun setTemporalDenoiseStrength(value: Float) {
+        _uiState.update { it.copy(temporalDenoiseStrength = value.coerceIn(0f, 1f)) }
+    }
+
+    fun setTemporalSharpness(value: Float) {
+        _uiState.update { it.copy(temporalSharpness = value.coerceIn(0f, 1f)) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Gyro Stabilization & External Files
+    // -----------------------------------------------------------------------
     fun setStabilizationEnabled(enabled: Boolean) {
         _uiState.update { it.copy(stabilizationEnabled = enabled) }
     }
@@ -242,6 +475,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(smoothness = value.coerceIn(0f, 1f)) }
     }
 
+    fun onGcsvSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingGcsv = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { GcsvParser.parse(context.contentResolver, uri) }
+            }
+            result.onSuccess { gcsv ->
+                _uiState.update {
+                    it.copy(externalGcsv = gcsv, isLoadingGcsv = false, errorMessage = null)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingGcsv = false,
+                        errorMessage = err.message ?: "Failed to parse .gcsv gyro log",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearGcsv() {
+        _uiState.update { it.copy(externalGcsv = null) }
+    }
+
+    fun onDeviceProfileSelected(uri: Uri) {
+        val context = getApplication<Application>()
+        _uiState.update { it.copy(isLoadingDeviceProfile = true, errorMessage = null) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val profile = DeviceProfileStore.parse(context.contentResolver, uri)
+                    DeviceProfileStore.saveLastProfile(context, profile)
+                    profile
+                }
+            }
+            result.onSuccess { profile ->
+                _uiState.update {
+                    it.copy(
+                        deviceProfile = profile,
+                        isLoadingDeviceProfile = false,
+                        errorMessage = null,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingDeviceProfile = false,
+                        errorMessage = err.message ?: "Failed to parse lens profile .json",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDeviceProfile() {
+        DeviceProfileStore.clearLastProfile(getApplication())
+        _uiState.update { it.copy(deviceProfile = null) }
+    }
+
+    // -----------------------------------------------------------------------
+    // DCP Profile & Settings
+    // -----------------------------------------------------------------------
     fun onDcpSelected(uri: Uri) {
         val context = getApplication<Application>()
         _uiState.update { it.copy(isLoadingDcp = true, errorMessage = null) }
@@ -253,6 +550,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(dcpProfile = profile, isLoadingDcp = false, errorMessage = null)
                 }
+                refreshPreview()
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -266,10 +564,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearDcp() {
         _uiState.update { it.copy(dcpProfile = null) }
+        refreshPreview()
     }
 
     fun applyDefaultDcp() {
         _uiState.update { it.copy(dcpProfile = it.defaultDcpProfile) }
+        refreshPreview()
     }
 
     fun openSettings() {
@@ -298,6 +598,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         errorMessage = null,
                     )
                 }
+                if (_uiState.value.currentScreen == AppScreen.EDITOR) {
+                    refreshPreview()
+                }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -317,8 +620,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 dcpProfile = if (current.dcpProfile === current.defaultDcpProfile) null else current.dcpProfile,
             )
         }
+        if (_uiState.value.currentScreen == AppScreen.EDITOR) {
+            refreshPreview()
+        }
     }
 
+    // -----------------------------------------------------------------------
+    // 3D .cube LUT
+    // -----------------------------------------------------------------------
     fun onCubeLutSelected(uri: Uri) {
         val context = getApplication<Application>()
         _uiState.update { it.copy(isLoadingLut = true, errorMessage = null) }
@@ -330,6 +639,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(cubeLut = lut, isLoadingLut = false, errorMessage = null)
                 }
+                refreshPreview()
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -343,107 +653,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearCubeLut() {
         _uiState.update { it.copy(cubeLut = null) }
+        refreshPreview()
     }
 
     fun setLutIntensity(value: Float) {
         _uiState.update { it.copy(lutIntensity = value.coerceIn(0f, 1f)) }
     }
 
-    fun onGcsvSelected(uri: Uri) {
-        val context = getApplication<Application>()
-        _uiState.update { it.copy(isLoadingGcsv = true, errorMessage = null) }
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { GcsvParser.parse(context.contentResolver, uri) }
-            }
-            result.onSuccess { gcsv ->
-                _uiState.update {
-                    it.copy(externalGcsv = gcsv, isLoadingGcsv = false, errorMessage = null)
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isLoadingGcsv = false,
-                        errorMessage = err.message ?: "Failed to parse .gcsv gyro file",
-                    )
-                }
-            }
-        }
-    }
-
-    fun onDeviceProfileSelected(uri: Uri) {
-        val context = getApplication<Application>()
-        _uiState.update { it.copy(isLoadingDeviceProfile = true, errorMessage = null) }
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val profile = DeviceProfileStore.parse(context.contentResolver, uri)
-                    DeviceProfileStore.saveLastProfile(context, profile)
-                    profile
-                }
-            }
-            result.onSuccess { profile ->
-                _uiState.update {
-                    it.copy(
-                        deviceProfile = profile,
-                        isLoadingDeviceProfile = false,
-                        errorMessage = null,
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isLoadingDeviceProfile = false,
-                        errorMessage = err.message ?: "Failed to parse device .json profile",
-                    )
-                }
-            }
-        }
-    }
-
-    fun clearDeviceProfile() {
-        DeviceProfileStore.clearLastProfile(getApplication())
-        _uiState.update { it.copy(deviceProfile = null) }
-    }
-
+    // -----------------------------------------------------------------------
+    // Export
+    // -----------------------------------------------------------------------
     fun suggestedOutputFilename(): String {
-        val state = _uiState.value
-        val base = state.selectedClip?.displayName
+        val snapshot = _uiState.value
+        val baseName = snapshot.selectedClip?.displayName
             ?.substringBeforeLast('.')
             ?.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            ?: "rawcine_export"
-        return "${base}_${state.targetGamut.shortLabel}_${state.logCurve.shortLabel}_10bit.mp4"
+            ?.ifBlank { "rawcine" }
+            ?: "rawcine"
+        val gamutTag = snapshot.targetGamut.shortLabel.replace(".", "")
+        val curveTag = snapshot.logCurve.shortLabel.replace("-", "")
+        return "${baseName}_${gamutTag}_${curveTag}_10bit.mp4"
     }
 
     fun startExport(outputUri: Uri) {
-        val state = _uiState.value
-        val clip = state.selectedClip ?: return
-        if (clip.info == null || state.isExporting) return
+        val snapshot = _uiState.value
+        val clip = snapshot.selectedClip ?: return
+        if (snapshot.isExporting) return
+
+        activePreviewJob?.cancel()
+        activePreviewJob = null
 
         val request = ExportRequest(
             inputUri = clip.uri,
             outputUri = outputUri,
-            targetGamut = state.targetGamut,
-            logCurve = state.logCurve,
-            highlightRecoveryEnabled = state.highlightRecoveryEnabled,
-            highlightRecoveryStrength = state.highlightRecoveryStrength,
-            denoiseEnabled = state.denoiseEnabled,
-            denoiseStrength = state.denoiseStrength,
-            stabilizationEnabled = state.stabilizationEnabled,
-            smoothness = state.smoothness,
-            dcpProfile = state.dcpProfile,
-            cubeLut = state.cubeLut,
-            lutIntensity = state.lutIntensity,
-            externalGyroData = if (state.isMissingEmbeddedGyro) state.externalGcsv else null,
-            deviceProfile = if (state.isMissingEmbeddedGyro) state.deviceProfile else null,
+            targetGamut = snapshot.targetGamut,
+            logCurve = snapshot.logCurve,
+            highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
+            highlightRecoveryStrength = snapshot.highlightRecoveryStrength,
+            denoiseEnabled = snapshot.denoiseEnabled,
+            lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
+            lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
+            chromaDenoiseEnabled = snapshot.chromaDenoiseEnabled,
+            chromaDenoiseStrength = snapshot.chromaDenoiseStrength,
+            temporalDenoiseEnabled = snapshot.temporalDenoiseEnabled,
+            temporalDenoiseStrength = snapshot.temporalDenoiseStrength,
+            temporalSharpness = snapshot.temporalSharpness,
+            stabilizationEnabled = snapshot.stabilizationEnabled,
+            smoothness = snapshot.smoothness,
+            dcpProfile = snapshot.dcpProfile,
+            cubeLut = snapshot.cubeLut,
+            lutIntensity = snapshot.lutIntensity,
+            externalGyroData = snapshot.externalGcsv,
+            deviceProfile = snapshot.deviceProfile,
         )
 
         _uiState.update {
             it.copy(
                 isExporting = true,
-                lastSummary = null,
+                isRenderingPreview = false,
                 errorMessage = null,
-                exportProgress = null,
+                lastSummary = null,
+                exportProgress = ExportProgress(phase = com.example.encoder.ExportPhase.OPENING),
             )
         }
 
@@ -454,16 +724,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         context = getApplication(),
                         request = request,
                         onProgress = { progress ->
-                            _uiState.update { current ->
-                                current.copy(exportProgress = progress)
-                            }
+                            _uiState.update { it.copy(exportProgress = progress) }
                         },
                     )
                 }
                 _uiState.update {
                     it.copy(
                         isExporting = false,
+                        exportProgress = null,
                         lastSummary = summary,
+                        errorMessage = null,
                     )
                 }
             } catch (_: CancellationException) {
@@ -505,6 +775,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         activeExportJob?.cancel()
+        activePreviewJob?.cancel()
+        McrawNativeReader.clearStagedCache(getApplication<Application>().cacheDir)
+        glPreviewDispatcher.close()
+        glPreviewExecutor.shutdown()
         glExportDispatcher.close()
         glExportExecutor.shutdown()
         super.onCleared()

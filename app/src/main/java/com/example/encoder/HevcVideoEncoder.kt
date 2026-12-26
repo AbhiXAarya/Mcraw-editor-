@@ -73,7 +73,13 @@ data class ExportRequest(
     val highlightRecoveryEnabled: Boolean = true,
     val highlightRecoveryStrength: Float = 0.85f,
     val denoiseEnabled: Boolean = true,
-    val denoiseStrength: Float = 0.45f,
+    val lumaDenoiseEnabled: Boolean = true,
+    val lumaDenoiseStrength: Float = 0.40f,
+    val chromaDenoiseEnabled: Boolean = true,
+    val chromaDenoiseStrength: Float = 0.65f,
+    val temporalDenoiseEnabled: Boolean = false,
+    val temporalDenoiseStrength: Float = 0.55f,
+    val temporalSharpness: Float = 0.35f,
     val stabilizationEnabled: Boolean = true,
     val smoothness: Float = 0.5f,
     val readoutTimeMs: Float = 15.0f,
@@ -513,7 +519,7 @@ class HevcVideoEncoder(
             onProgress(ExportProgress(phase = ExportPhase.OPENING))
 
             McrawNativeReader().use { reader ->
-                val container = reader.open(resolver, request.inputUri)
+                val container = reader.open(resolver, request.inputUri, context.cacheDir)
                 val frameTimestamps = reader.getFrameTimestampsNs()
                 val totalFrames = container.frameCount
                 require(totalFrames > 0) { "No video frames found in .mcraw container" }
@@ -641,15 +647,26 @@ class HevcVideoEncoder(
                                 highlightRecoveryEnabled = request.highlightRecoveryEnabled,
                                 highlightRecoveryStrength = request.highlightRecoveryStrength,
                                 denoiseEnabled = request.denoiseEnabled,
-                                denoiseStrength = request.denoiseStrength,
+                                lumaDenoiseEnabled = request.lumaDenoiseEnabled,
+                                lumaDenoiseStrength = request.lumaDenoiseStrength,
+                                chromaDenoiseEnabled = request.chromaDenoiseEnabled,
+                                chromaDenoiseStrength = request.chromaDenoiseStrength,
+                                temporalDenoiseEnabled = request.temporalDenoiseEnabled,
+                                temporalDenoiseStrength = request.temporalDenoiseStrength,
+                                temporalSharpness = request.temporalSharpness,
                                 exposureOffsetEv = request.exposureOffsetEv,
                                 dcpProfile = request.dcpProfile,
                                 cubeLut = request.cubeLut,
                                 lutIntensity = request.lutIntensity,
+                                previewViewTransform = false,
                             )
 
                             RawGlPipeline(context).use { glPipeline ->
-                                glPipeline.initialize(container.width, container.height)
+                                glPipeline.initialize(
+                                    width = container.width,
+                                    height = container.height,
+                                    allocateTemporalHistory = renderSettings.activeTemporalPrevFrames > 0,
+                                )
 
                                 // Double-buffered producer-consumer pipeline:
                                 // CPU decodes frame N+1 + computes gyro warp while GPU shaders
