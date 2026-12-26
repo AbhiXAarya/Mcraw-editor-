@@ -10,6 +10,7 @@ use std::slice;
 
 use gyroflow_core::gyro_source::TimeIMU;
 use gyroflow_core::lens_profile::LensProfile;
+use gyroflow_core::stabilization::{ComputeParams, FrameTransform};
 use gyroflow_core::StabilizationManager;
 
 pub const GF_OK: i32 = 0;
@@ -147,19 +148,18 @@ impl GfEngine {
         self.horizon_lock_amount = horizon_lock_amount.clamp(0.0, 1.0);
 
         let duration_ms = (self.frame_count as f64 / self.fps) * 1000.0;
-        self.stab
-            .init_size((self.width, self.height), (self.width, self.height));
         {
             let mut params = self.stab.params.write();
             params.fps = self.fps;
             params.frame_count = self.frame_count;
             params.duration_ms = duration_ms;
             params.frame_readout_time = self.readout_time_ms;
-            params.video_size = (self.width, self.height);
+            params.size = (self.width, self.height);
             params.output_size = (self.width, self.height);
             params.max_zoom = Some(self.max_zoom_percent);
             params.adaptive_zoom_window = 4.0;
         }
+        self.stab.init_size();
         {
             let mut smoothing = self.stab.smoothing.write();
             let lock_percent = self.horizon_lock_amount * 100.0;
@@ -187,13 +187,14 @@ impl GfEngine {
         self.lens = lens;
 
         let mut profile = LensProfile::default();
-        profile.calib_dimension = (self.width, self.height);
+        profile.calib_dimension.w = self.width;
+        profile.calib_dimension.h = self.height;
         profile.input_horizontal_stretch = 1.0;
         profile.input_vertical_stretch = 1.0;
         profile.fisheye_params.camera_matrix = vec![
-            vec![lens.fx as f64, 0.0, lens.cx as f64],
-            vec![0.0, lens.fy as f64, lens.cy as f64],
-            vec![0.0, 0.0, 1.0],
+            [lens.fx as f64, 0.0, lens.cx as f64],
+            [0.0, lens.fy as f64, lens.cy as f64],
+            [0.0, 0.0, 1.0],
         ];
         profile.fisheye_params.distortion_coeffs = vec![
             lens.k1 as f64,
@@ -260,7 +261,7 @@ impl GfEngine {
             gyro_src.imu_transforms.imu_orientation = Some(imu_orientation.to_string());
             gyro_src.imu_transforms.imu_lpf = self.low_pass_hz;
             {
-                let mut md = gyro_src.file_metadata.write();
+                let mut md = gyro_src.file_metadata.0.write();
                 md.imu_orientation = Some(imu_orientation.to_string());
                 md.raw_imu = raw_imu;
             }
@@ -282,11 +283,11 @@ impl GfEngine {
         if !self.has_imu || frame_index < 0 || max_rows == 0 {
             return GF_ERR_NO_IMU;
         }
-        let timestamp_us = timestamp_ns / 1000;
-        let compute_params = self.stab.params.read().clone();
-        let transform = gyroflow_core::stabilization::FrameTransform::at_timestamp(
+        let timestamp_ms = timestamp_ns as f64 * 1e-6;
+        let compute_params = ComputeParams::from_manager(&self.stab);
+        let transform = FrameTransform::at_timestamp(
             &compute_params,
-            timestamp_us,
+            timestamp_ms,
             frame_index as usize,
         );
 
@@ -296,7 +297,7 @@ impl GfEngine {
         }
 
         for r in 0..rows {
-            // Gyroflow stores per-row 3x3 homography matrices in row-major order
+            // Copy leading 3x3 homography matrix in row-major order.
             let m = &transform.matrices[r];
             let base = r * 9;
             out_matrices[base..base + 9].copy_from_slice(&[

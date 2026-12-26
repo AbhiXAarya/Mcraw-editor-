@@ -164,6 +164,13 @@ jobs:
               || git clone --depth 1 https://github.com/gyroflow/gyroflow.git "${GYROFLOW_DIR}"
           ) 2>&1 | tee -a build-gyroflow.log
 
+          echo "=== gyroflow-core v1.7.1 API check ===" | tee -a build-gyroflow.log
+          (
+            grep -nE 'pub struct Dimensions|pub struct ReadOnlyFileMetadata|pub fn from_manager|pub struct FrameTransform' "${GYROFLOW_DIR}/src/core/" -r -A 8 || true
+            grep -nE 'pub matrices:|pub fov:' "${GYROFLOW_DIR}/src/core/stabilization/frame_transform.rs" || true
+            grep -nE 'pub fn init_size|pub fn set_size|pub fn set_output_size' "${GYROFLOW_DIR}/src/core/lib.rs" || true
+          ) | head -n 80 | tee -a build-gyroflow.log
+
           echo "=== Building latest gyroflow-core C-ABI cdylib for arm64-v8a ===" | tee -a build-gyroflow.log
           (
             cd "${GYROFLOW_FFI_DIR}" && \
