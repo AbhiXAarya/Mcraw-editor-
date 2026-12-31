@@ -60,7 +60,11 @@ object ProfileLibraryStore {
      * Returns null if no folder is set, permission was revoked, or creation fails,
      * so callers can cleanly fall back to the SAF CreateDocument picker.
      */
-    fun createExportFileUri(context: Context, displayName: String): Uri? {
+    fun createExportFileUri(
+        context: Context,
+        displayName: String,
+        mimeType: String = "video/mp4",
+    ): Uri? {
         val treeUri = loadExportFolderUri(context) ?: return null
         return runCatching {
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -71,7 +75,7 @@ object ProfileLibraryStore {
             DocumentsContract.createDocument(
                 context.contentResolver,
                 parentDocUri,
-                "video/mp4",
+                mimeType,
                 safeName,
             )
         }.getOrNull()

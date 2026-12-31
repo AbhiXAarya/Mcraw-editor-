@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VideoLibrary
@@ -66,6 +67,7 @@ fun HomeLibraryScreen(
     onImportFolder: () -> Unit,
     onRefreshLibrary: () -> Unit,
     onPickSingleClip: () -> Unit,
+    onPickSingleDng: () -> Unit,
     onClipClick: (LibraryClipItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -113,7 +115,10 @@ fun HomeLibraryScreen(
                         )
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         if (state.libraryFolderUri != null) {
                             IconButton(
                                 onClick = onRefreshLibrary,
@@ -136,11 +141,30 @@ fun HomeLibraryScreen(
                             }
                         }
                         OutlinedButton(
+                            onClick = onPickSingleDng,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("open_single_dng_button"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.PhotoCamera,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "DNG",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        OutlinedButton(
                             onClick = onPickSingleClip,
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .testTag("open_single_clip_button"),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Icon(
@@ -148,9 +172,9 @@ fun HomeLibraryScreen(
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Single",
+                                text = "RAW",
                                 style = MaterialTheme.typography.labelMedium,
                             )
                         }
@@ -162,11 +186,13 @@ fun HomeLibraryScreen(
                 item(key = "empty_no_folder") {
                     EmptyLibraryCard(
                         title = stringResource(R.string.empty_library_title),
-                        body = stringResource(R.string.empty_library_body),
+                        body = stringResource(R.string.empty_library_body_dng),
                         primaryActionLabel = stringResource(R.string.action_import_folder),
                         onPrimaryAction = onImportFolder,
                         secondaryActionLabel = stringResource(R.string.action_open_single),
                         onSecondaryAction = onPickSingleClip,
+                        tertiaryActionLabel = stringResource(R.string.action_import_dng),
+                        onTertiaryAction = onPickSingleDng,
                     )
                 }
             } else if (state.isScanningLibrary && state.libraryClips.isEmpty()) {
@@ -189,7 +215,7 @@ fun HomeLibraryScreen(
                                 strokeWidth = 3.dp,
                             )
                             Text(
-                                text = "Scanning folder for .mcraw clips...",
+                                text = "Scanning folder for .mcraw & .dng files...",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -200,11 +226,13 @@ fun HomeLibraryScreen(
                 item(key = "empty_no_clips") {
                     EmptyLibraryCard(
                         title = stringResource(R.string.empty_folder_title),
-                        body = stringResource(R.string.empty_folder_body),
+                        body = stringResource(R.string.empty_folder_body_dng),
                         primaryActionLabel = stringResource(R.string.action_change_folder),
                         onPrimaryAction = onImportFolder,
                         secondaryActionLabel = stringResource(R.string.action_open_single),
                         onSecondaryAction = onPickSingleClip,
+                        tertiaryActionLabel = stringResource(R.string.action_import_dng),
+                        onTertiaryAction = onPickSingleDng,
                     )
                 }
             } else {
@@ -322,7 +350,7 @@ private fun LibraryHeroHeader(
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    text = stringResource(R.string.hero_subtitle),
+                    text = stringResource(R.string.hero_subtitle_updated),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -355,19 +383,35 @@ private fun LibraryClipCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val isDng = clip.isDng
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                color = if (isDng) {
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+                } else {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isDng) {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                    },
+                ),
             ) {
                 Box(
                     modifier = Modifier.size(44.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.Movie,
+                        imageVector = if (isDng) Icons.Outlined.PhotoCamera else Icons.Outlined.Movie,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = if (isDng) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -385,6 +429,7 @@ private fun LibraryClipCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val meta = buildString {
+                    if (isDng) append("DNG RAW · ")
                     if (clip.folderLabel.isNotEmpty()) {
                         append(clip.folderLabel)
                         append(" · ")
@@ -392,7 +437,7 @@ private fun LibraryClipCard(
                     if (clip.sizeBytes > 0L) {
                         append(formatFileSize(clip.sizeBytes))
                     } else {
-                        append(".mcraw")
+                        append(if (isDng) ".dng" else ".mcraw")
                     }
                     if (clip.lastModifiedMs > 0L) {
                         append(" · ")
@@ -426,6 +471,8 @@ private fun EmptyLibraryCard(
     onPrimaryAction: () -> Unit,
     secondaryActionLabel: String,
     onSecondaryAction: () -> Unit,
+    tertiaryActionLabel: String,
+    onTertiaryAction: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -475,15 +522,46 @@ private fun EmptyLibraryCard(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(text = primaryActionLabel, style = MaterialTheme.typography.labelLarge)
             }
-            OutlinedButton(
-                onClick = onSecondaryAction,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("empty_open_single_button"),
-                shape = RoundedCornerShape(12.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(text = secondaryActionLabel, style = MaterialTheme.typography.labelLarge)
+                OutlinedButton(
+                    onClick = onTertiaryAction,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("empty_import_dng_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PhotoCamera,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = tertiaryActionLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onSecondaryAction,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("empty_open_single_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = secondaryActionLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

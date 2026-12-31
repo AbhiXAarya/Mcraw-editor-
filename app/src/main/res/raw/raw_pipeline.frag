@@ -32,6 +32,10 @@ uniform int uDcpHsvEnabled;
 uniform highp sampler3D uDcpHsvTex;
 uniform vec3 uDcpHsvDims; // (hueDivs, satDivs, valDivs)
 
+// Optional LinearRaw RGB DNG input (e.g., ProRAW or RawCine-exported .dng)
+uniform int uIsLinearRgb;
+uniform highp usampler2D uLinearRgbTex;
+
 // Returns sensor color channel at integer pixel coord: 0 = R, 1 = G, 2 = B
 int getBayerChannel(ivec2 p) {
     int phase = (p.x & 1) | ((p.y & 1) << 1);
@@ -281,9 +285,17 @@ vec3 applyDcpHsvTable(vec3 linearRgb) {
 void main() {
     ivec2 px = ivec2(clamp(vUv * vec2(uImageSize), vec2(0.0), vec2(uImageSize - ivec2(1))));
 
-    vec3 camRgb = demosaicMalvarHeCutler(px);
-    if (uHighlightRecoveryEnabled != 0 && uHighlightRecoveryStrength > 0.0) {
-        camRgb = reconstructHighlights(camRgb, px);
+    vec3 camRgb;
+    if (uIsLinearRgb != 0) {
+        vec3 lin = vec3(texelFetch(uLinearRgbTex, px, 0).rgb) / 65535.0;
+        float greenGain = 1.0 / max(uAsShotNeutral.g, 1e-4);
+        vec3 wbRatio = (1.0 / max(uAsShotNeutral, vec3(1e-4))) / greenGain;
+        camRgb = max(lin * wbRatio, vec3(0.0));
+    } else {
+        camRgb = demosaicMalvarHeCutler(px);
+        if (uHighlightRecoveryEnabled != 0 && uHighlightRecoveryStrength > 0.0) {
+            camRgb = reconstructHighlights(camRgb, px);
+        }
     }
 
     // Apply DCP HueSatMap / LookTable in linear working space before gamut mapping

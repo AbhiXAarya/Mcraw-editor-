@@ -73,6 +73,7 @@ import com.example.encoder.ExportProgress
 import com.example.encoder.ExportSummary
 import com.example.pipeline.FolderAssetItem
 import com.example.pipeline.LogCurve
+import com.example.pipeline.PhotoExportFormat
 import com.example.pipeline.TargetGamut
 import java.util.Locale
 
@@ -100,8 +101,32 @@ fun MainScreen(
         }
     }
 
+    val pickDngLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onDngSelected(uri)
+        }
+    }
+
     val createMp4Launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("video/mp4"),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.startExport(uri)
+        }
+    }
+
+    val createJpegLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/jpeg"),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.startExport(uri)
+        }
+    }
+
+    val createDngLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/x-adobe-dng"),
     ) { uri ->
         if (uri != null) {
             viewModel.startExport(uri)
@@ -148,6 +173,14 @@ fun MainScreen(
         }
     }
 
+    val pickRawNindModelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importRawNindModelFromUri(uri)
+        }
+    }
+
     BackHandler(enabled = state.currentScreen == AppScreen.EDITOR && !state.isSettingsOpen) {
         viewModel.backToLibrary()
     }
@@ -161,8 +194,12 @@ fun MainScreen(
                 ExportActionBar(
                     state = state,
                     onExportClick = {
-                        viewModel.exportToConfiguredFolderOrFallback { filename ->
-                            createMp4Launcher.launch(filename)
+                        viewModel.exportToConfiguredFolderOrFallback { filename, mimeType ->
+                            when (mimeType) {
+                                "image/jpeg" -> createJpegLauncher.launch(filename)
+                                "image/x-adobe-dng" -> createDngLauncher.launch(filename)
+                                else -> createMp4Launcher.launch(filename)
+                            }
                         }
                     },
                     onPickMcrawClick = {
@@ -191,8 +228,13 @@ fun MainScreen(
                         onImportFolder = { pickFolderLauncher.launch(null) },
                         onRefreshLibrary = viewModel::refreshLibrary,
                         onPickSingleClip = { pickMcrawLauncher.launch(arrayOf("*/*")) },
+                        onPickSingleDng = { pickDngLauncher.launch(arrayOf("image/x-adobe-dng", "*/*")) },
                         onClipClick = { clip ->
-                            viewModel.onClipSelected(clip.uri, clip.displayName)
+                            if (clip.isDng) {
+                                viewModel.onDngSelected(clip.uri, clip.displayName)
+                            } else {
+                                viewModel.onClipSelected(clip.uri, clip.displayName)
+                            }
                         },
                     )
                 }
@@ -238,6 +280,24 @@ fun MainScreen(
                         onClearCubeLut = viewModel::clearCubeLut,
                         onLutIntensityChange = viewModel::setLutIntensity,
                         onBitrateChange = viewModel::setExportBitrateMbps,
+                        onPhotoExposureChange = viewModel::setPhotoExposureEv,
+                        onWbTempChange = viewModel::setWbTempOffset,
+                        onWbTintChange = viewModel::setWbTintOffset,
+                        onPhotoContrastChange = viewModel::setPhotoContrast,
+                        onPhotoHighlightsChange = viewModel::setPhotoHighlights,
+                        onPhotoShadowsChange = viewModel::setPhotoShadows,
+                        onPhotoSaturationChange = viewModel::setPhotoSaturation,
+                        onResetPhotoDevelop = viewModel::resetPhotoDevelop,
+                        onSelectPhotoExportFormat = viewModel::selectPhotoExportFormat,
+                        onJpegQualityChange = viewModel::setJpegQuality,
+                        onDownloadRawNind = viewModel::downloadRawNindModel,
+                        onCancelRawNindDownload = viewModel::cancelRawNindDownload,
+                        onImportRawNindModel = { pickRawNindModelLauncher.launch(arrayOf("*/*")) },
+                        onDeleteRawNindModel = viewModel::deleteRawNindModel,
+                        onSetRawNindUseNnapi = viewModel::setRawNindUseNnapi,
+                        onRunRawNind = viewModel::runRawNindDenoise,
+                        onCancelRawNind = viewModel::cancelRawNindDenoise,
+                        onToggleUseAiDenoised = viewModel::toggleUseAiDenoisedResult,
                     )
                 }
             }
@@ -301,6 +361,24 @@ private fun EditorScreen(
     onClearCubeLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
     onBitrateChange: (Int?) -> Unit,
+    onPhotoExposureChange: (Float) -> Unit,
+    onWbTempChange: (Float) -> Unit,
+    onWbTintChange: (Float) -> Unit,
+    onPhotoContrastChange: (Float) -> Unit,
+    onPhotoHighlightsChange: (Float) -> Unit,
+    onPhotoShadowsChange: (Float) -> Unit,
+    onPhotoSaturationChange: (Float) -> Unit,
+    onResetPhotoDevelop: () -> Unit,
+    onSelectPhotoExportFormat: (PhotoExportFormat) -> Unit,
+    onJpegQualityChange: (Int) -> Unit,
+    onDownloadRawNind: () -> Unit,
+    onCancelRawNindDownload: () -> Unit,
+    onImportRawNindModel: () -> Unit,
+    onDeleteRawNindModel: () -> Unit,
+    onSetRawNindUseNnapi: (Boolean) -> Unit,
+    onRunRawNind: () -> Unit,
+    onCancelRawNind: () -> Unit,
+    onToggleUseAiDenoised: (Boolean) -> Unit,
 ) {
     val clip = state.selectedClip
     Box(
@@ -340,8 +418,15 @@ private fun EditorScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     clip?.info?.let { info ->
-                        Text(
-                            text = String.format(
+                        val subtitleText = if (clip.isDng) {
+                            val meta = clip.dngImage?.metadata
+                            buildString {
+                                append("${info.width}×${info.height} · ")
+                                append(if (meta?.isLinearRgb == true) "Linear DNG" else "${info.bayerPattern.name} DNG")
+                                if (meta != null && meta.iso > 0) append(" · ISO ${meta.iso}")
+                            }
+                        } else {
+                            String.format(
                                 Locale.US,
                                 "%dx%d · %.2f fps · %s RAW · %d frames",
                                 info.width,
@@ -349,7 +434,10 @@ private fun EditorScreen(
                                 info.nominalFps,
                                 info.bayerPattern.name,
                                 info.frameCount,
-                            ),
+                            )
+                        }
+                        Text(
+                            text = subtitleText,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary,
                             maxLines = 1,
@@ -399,6 +487,16 @@ private fun EditorScreen(
                 }
             }
 
+            AnimatedVisibility(
+                visible = state.lastPhotoSummary != null && !state.isExporting,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                state.lastPhotoSummary?.let { summary ->
+                    PhotoExportSummaryCard(summary = summary)
+                }
+            }
+
             // 1. Live GPU Frame Preview
             FramePreviewCard(
                 state = state,
@@ -408,25 +506,55 @@ private fun EditorScreen(
                 onRefreshPreview = onRefreshPreview,
             )
 
-            // 2. Gyroflow Stabilization (core controls + nested .gcsv & Lens Folder .json)
-            GyroSectionCard(
-                state = state,
-                onStabilizationToggle = onStabilizationToggle,
-                onSmoothness = onSmoothness,
-                onMaxZoomChange = onMaxZoomChange,
-                onLowPassChange = onLowPassChange,
-                onHorizonLockToggle = onHorizonLockToggle,
-                onHorizonLockAmountChange = onHorizonLockAmountChange,
-                onSyncOffsetChange = onSyncOffsetChange,
-                onImuOrientationChange = onImuOrientationChange,
-                onPickGcsv = onPickGcsv,
-                onClearGcsv = onClearGcsv,
-                onSelectLensFromFolder = onSelectLensFromFolder,
-                onClearLensJson = onClearLensJson,
-                onOpenSettings = onOpenSettings,
-            )
+            // 2. RAW Photo Develop (DNG) OR Gyroflow Stabilization (.mcraw)
+            if (state.isDngActive) {
+                PhotoDevelopCard(
+                    state = state,
+                    onExposureChange = onPhotoExposureChange,
+                    onTempChange = onWbTempChange,
+                    onTintChange = onWbTintChange,
+                    onContrastChange = onPhotoContrastChange,
+                    onHighlightsChange = onPhotoHighlightsChange,
+                    onShadowsChange = onPhotoShadowsChange,
+                    onSaturationChange = onPhotoSaturationChange,
+                    onReset = onResetPhotoDevelop,
+                    onCommit = onRefreshPreview,
+                )
+            } else {
+                GyroSectionCard(
+                    state = state,
+                    onStabilizationToggle = onStabilizationToggle,
+                    onSmoothness = onSmoothness,
+                    onMaxZoomChange = onMaxZoomChange,
+                    onLowPassChange = onLowPassChange,
+                    onHorizonLockToggle = onHorizonLockToggle,
+                    onHorizonLockAmountChange = onHorizonLockAmountChange,
+                    onSyncOffsetChange = onSyncOffsetChange,
+                    onImuOrientationChange = onImuOrientationChange,
+                    onPickGcsv = onPickGcsv,
+                    onClearGcsv = onClearGcsv,
+                    onSelectLensFromFolder = onSelectLensFromFolder,
+                    onClearLensJson = onClearLensJson,
+                    onOpenSettings = onOpenSettings,
+                )
+            }
 
-            // 3. Advanced Noise Reduction (Luma / Chroma / Temporal + Sharpness)
+            // 2b. Darktable RawNIND AI RAW Denoise (for .dng Bayer photos)
+            if (state.isDngActive) {
+                RawNindDenoiseCard(
+                    state = state,
+                    onDownloadModel = onDownloadRawNind,
+                    onCancelDownload = onCancelRawNindDownload,
+                    onImportModel = onImportRawNindModel,
+                    onDeleteModel = onDeleteRawNindModel,
+                    onSetUseNnapi = onSetRawNindUseNnapi,
+                    onRunDenoise = onRunRawNind,
+                    onCancelDenoise = onCancelRawNind,
+                    onToggleUseResult = onToggleUseAiDenoised,
+                )
+            }
+
+            // 3. Advanced Noise Reduction (Luma / Chroma; plus Temporal + Sharpness for video)
             AdvancedDenoiseCard(
                 state = state,
                 onMasterToggle = onDenoiseMasterToggle,
@@ -480,11 +608,19 @@ private fun EditorScreen(
                 )
             }
 
-            // 7. Export Settings (Bitrate)
-            ExportBitrateCard(
-                state = state,
-                onBitrateChange = onBitrateChange,
-            )
+            // 7. Export Settings (JPEG / HDR10 / DNG for photos; HEVC Bitrate for video)
+            if (state.isDngActive) {
+                PhotoExportFormatCard(
+                    state = state,
+                    onSelectFormat = onSelectPhotoExportFormat,
+                    onQualityChange = onJpegQualityChange,
+                )
+            } else {
+                ExportBitrateCard(
+                    state = state,
+                    onBitrateChange = onBitrateChange,
+                )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
         }
@@ -1043,20 +1179,40 @@ private fun ExportActionBar(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} · 10-bit · ${state.effectiveBitrateMbps} Mbps",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = gyroStatus,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (state.hasEmbeddedV6Gyro || state.externalGcsv != null) {
-                            MaterialTheme.colorScheme.secondary
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
-                    )
+                    if (state.isDngActive) {
+                        Text(
+                            text = "${state.targetGamut.shortLabel} · ${state.photoExportFormat.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (state.photoExportFormat == PhotoExportFormat.DNG) {
+                                "16-bit Linear"
+                            } else {
+                                "Q${state.jpegQuality}%"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    } else {
+                        Text(
+                            text = "${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} · 10-bit · ${state.effectiveBitrateMbps} Mbps",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = gyroStatus,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.hasEmbeddedV6Gyro || state.externalGcsv != null) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                        )
+                    }
                 }
 
                 if (state.isExporting) {
@@ -1124,6 +1280,8 @@ private fun ExportActionBar(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         val label = when {
+                            state.canExport && state.isDngActive ->
+                                "Export ${state.photoExportFormat.shortLabel} (${state.targetGamut.shortLabel})"
                             state.canExport ->
                                 "Export ${state.targetGamut.shortLabel} · ${state.logCurve.shortLabel} 10-bit"
                             needsGcsv ->

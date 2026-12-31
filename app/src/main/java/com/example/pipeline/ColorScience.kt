@@ -151,11 +151,64 @@ object ColorScience {
         return out
     }
 
+    /**
+     * Converts a DNG white-balance `AsShotNeutral` triplet using user Temperature (-1 cool .. +1 warm)
+     * and Tint (-1 green .. +1 magenta) offsets.
+     * Remember: shader multiplies by `(1 / asShotNeutral) / (1 / asShotNeutral.g)`.
+     */
+    fun applyTempTint(
+        baseNeutral: FloatArray,
+        tempOffset: Float,
+        tintOffset: Float,
+    ): FloatArray {
+        val r0 = baseNeutral.getOrElse(0) { 1f }.coerceAtLeast(1e-4f)
+        val g0 = baseNeutral.getOrElse(1) { 1f }.coerceAtLeast(1e-4f)
+        val b0 = baseNeutral.getOrElse(2) { 1f }.coerceAtLeast(1e-4f)
+
+        val temp = tempOffset.coerceIn(-1f, 1f)
+        val tint = tintOffset.coerceIn(-1f, 1f)
+
+        // Warm (+temp) increases Red gain / decreases Blue gain (i.e., lowers neutral.r / raises neutral.b)
+        val rGainScale = Math.pow(2.0, (temp * 0.65).toDouble()).toFloat()
+        val bGainScale = Math.pow(2.0, (-temp * 0.65).toDouble()).toFloat()
+        // Magenta (+tint) decreases Green gain relative to R/B (raises neutral.g)
+        val gGainScale = Math.pow(2.0, (-tint * 0.45).toDouble()).toFloat()
+
+        return floatArrayOf(
+            (r0 / rGainScale).coerceIn(1e-4f, 10f),
+            (g0 / gGainScale).coerceIn(1e-4f, 10f),
+            (b0 / bGainScale).coerceIn(1e-4f, 10f),
+        )
+    }
+
+    /** Official CIE 1931 XYZ (D65) -> linear sRGB / Rec.709 matrix (row-major). */
+    val XYZ_D65_TO_SRGB_ROW_MAJOR = floatArrayOf(
+        3.2404542f, -1.5371385f, -0.4985314f,
+        -0.9692660f, 1.8760108f, 0.0415560f,
+        0.0556434f, -0.2040259f, 1.0572252f,
+    )
+
+    /**
+     * Builds a column-major GLSL mat3 mapping from [sourceGamut] linear RGB -> linear sRGB/Rec.709.
+     */
+    fun buildGamutToSrgbColMajor(sourceGamut: TargetGamut): FloatArray {
+        val gamutToXyz = invert3x3(sourceGamut.xyzToGamutRowMajor) ?: IDENTITY_3X3
+        return transpose3x3(multiply3x3(XYZ_D65_TO_SRGB_ROW_MAJOR, gamutToXyz))
+    }
+
+    /**
+     * Builds a column-major GLSL mat3 mapping from [sourceGamut] linear RGB -> linear BT.2020.
+     */
+    fun buildGamutToRec2020ColMajor(sourceGamut: TargetGamut): FloatArray {
+        if (sourceGamut == TargetGamut.REC2020) return transpose3x3(IDENTITY_3X3)
+        val gamutToXyz = invert3x3(sourceGamut.xyzToGamutRowMajor) ?: IDENTITY_3X3
+        return transpose3x3(multiply3x3(TargetGamut.REC2020.xyzToGamutRowMajor, gamutToXyz))
+    }
+
     private fun isUsableMatrix(m: FloatArray): Boolean {
         if (m.size < 9) return false
         val det = determinant3x3(m)
         if (!det.isFinite() || abs(det) < 1e-5f) return false
-        // Skip uninitialized placeholder identity matrices only when checking ForwardMatrix preference
         return true
     }
 
@@ -164,7 +217,7 @@ object ColorScience {
             m[1] * (m[3] * m[8] - m[5] * m[6]) +
             m[2] * (m[3] * m[7] - m[4] * m[6])
 
-    private fun invert3x3(m: FloatArray): FloatArray? {
+    fun invert3x3(m: FloatArray): FloatArray? {
         val det = determinant3x3(m)
         if (!det.isFinite() || abs(det) < 1e-6f) return null
         val invDet = 1.0f / det
@@ -200,7 +253,7 @@ object ColorScience {
         m[2], m[5], m[8],
     )
 
-    private val IDENTITY_3X3 = floatArrayOf(
+    val IDENTITY_3X3 = floatArrayOf(
         1f, 0f, 0f,
         0f, 1f, 0f,
         0f, 0f, 1f,

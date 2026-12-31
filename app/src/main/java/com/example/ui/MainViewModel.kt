@@ -24,6 +24,8 @@ import com.example.pipeline.DcpProfile
 import com.example.pipeline.DcpProfileParser
 import com.example.pipeline.DeviceProfile
 import com.example.pipeline.DeviceProfileStore
+import com.example.pipeline.DngImage
+import com.example.pipeline.DngParser
 import com.example.pipeline.FolderAssetItem
 import com.example.pipeline.GcsvGyroData
 import com.example.pipeline.GcsvParser
@@ -31,7 +33,14 @@ import com.example.pipeline.LibraryClipItem
 import com.example.pipeline.LogCurve
 import com.example.pipeline.McrawLibraryStore
 import com.example.pipeline.McrawPreviewRenderer
+import com.example.pipeline.PhotoExportFormat
+import com.example.pipeline.PhotoExportSummary
+import com.example.pipeline.PhotoExporter
 import com.example.pipeline.ProfileLibraryStore
+import com.example.pipeline.ModelDownloadProgress
+import com.example.pipeline.RawNindDenoiser
+import com.example.pipeline.RawNindModelStatus
+import com.example.pipeline.RawNindModelStore
 import com.example.pipeline.RenderSettings
 import com.example.pipeline.TargetGamut
 import kotlinx.coroutines.CancellationException
@@ -56,6 +65,8 @@ data class SelectedClip(
     val displayName: String,
     val info: McrawContainerInfo?,
     val probeError: String? = null,
+    val isDng: Boolean = false,
+    val dngImage: DngImage? = null,
 )
 
 data class MainUiState(
@@ -123,6 +134,29 @@ data class MainUiState(
     val cubeLut: CubeLut3D? = null,
     val isLoadingLut: Boolean = false,
     val lutIntensity: Float = 1.0f,
+    // RAW Photo Develop & Export (.dng -> JPEG / HDR10 / DNG)
+    val photoExposureEv: Float = 0f,
+    val wbTempOffset: Float = 0f,
+    val wbTintOffset: Float = 0f,
+    val photoContrast: Float = 0f,
+    val photoHighlights: Float = 0f,
+    val photoShadows: Float = 0f,
+    val photoSaturation: Float = 0f,
+    val photoExportFormat: PhotoExportFormat = PhotoExportFormat.JPEG,
+    val jpegQuality: Int = 95,
+    val lastPhotoSummary: PhotoExportSummary? = null,
+    // Darktable RawNIND AI RAW Denoise (.dng Bayer pre-demosaic)
+    val rawNindModelStatus: RawNindModelStatus = RawNindModelStatus.Missing,
+    val rawNindDownloading: Boolean = false,
+    val rawNindDownloadProgress: ModelDownloadProgress? = null,
+    val rawNindUseNnapi: Boolean = true,
+    val rawNindIsRunning: Boolean = false,
+    val rawNindProgressFraction: Float = 0f,
+    val rawNindProgressText: String = "",
+    val rawNindProviderUsed: String = "",
+    val rawNindLastElapsedSec: Float = 0f,
+    val denoisedDngImage: DngImage? = null,
+    val useAiDenoisedResult: Boolean = false,
     // Export & capabilities
     /** Null = Auto bitrate recommended for clip resolution & FPS; otherwise manual Mbps (15..250). */
     val exportBitrateMbps: Int? = null,
@@ -135,20 +169,24 @@ data class MainUiState(
     val gyroBackendName: String = "unavailable",
     val nativeLoadError: String? = null,
 ) {
+    val isDngActive: Boolean
+        get() = selectedClip?.isDng == true
+
     val hasEmbeddedV6Gyro: Boolean
         get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount > 0
 
     val isMissingEmbeddedGyro: Boolean
-        get() = selectedClip?.info != null && selectedClip.info.gyroSampleCount <= 0
+        get() = !isDngActive && selectedClip?.info != null && selectedClip.info.gyroSampleCount <= 0
 
     val hasRequiredGyroForExport: Boolean
-        get() = !stabilizationEnabled || !isMissingEmbeddedGyro || externalGcsv != null
+        get() = isDngActive || !stabilizationEnabled || !isMissingEmbeddedGyro || externalGcsv != null
 
     val canExport: Boolean
         get() = selectedClip != null &&
             selectedClip.info != null &&
             hasRequiredGyroForExport &&
             !isExporting &&
+            !rawNindIsRunning &&
             !isInspectingClip &&
             !isLoadingGcsv
 
@@ -187,9 +225,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeExportJob: Job? = null
     private var activePreviewJob: Job? = null
+    private var activeModelDownloadJob: Job? = null
+    private var activeRawNindJob: Job? = null
 
     init {
         probeSystemCapabilities()
+        _uiState.update { it.copy(rawNindModelStatus = RawNindModelStore.getStatus(application)) }
         val savedProfile = DeviceProfileStore.loadLastProfile(application)
         if (savedProfile != null) {
             _uiState.update { it.copy(deviceProfile = savedProfile) }
@@ -332,21 +373,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun exportToConfiguredFolderOrFallback(onNeedPicker: (String) -> Unit) {
+    fun exportToConfiguredFolderOrFallback(onNeedPicker: (filename: String, mimeType: String) -> Unit) {
+        val snapshot = _uiState.value
         val filename = suggestedOutputFilename()
-        if (_uiState.value.exportFolderUri == null) {
-            onNeedPicker(filename)
+        val mimeType = if (snapshot.isDngActive) snapshot.photoExportFormat.mimeType else "video/mp4"
+        if (snapshot.exportFolderUri == null) {
+            onNeedPicker(filename, mimeType)
             return
         }
         val context = getApplication<Application>()
         viewModelScope.launch {
             val createdUri = withContext(Dispatchers.IO) {
-                ProfileLibraryStore.createExportFileUri(context, filename)
+                ProfileLibraryStore.createExportFileUri(context, filename, mimeType)
             }
             if (createdUri != null) {
                 startExport(createdUri)
             } else {
-                onNeedPicker(filename)
+                onNeedPicker(filename, mimeType)
             }
         }
     }
@@ -371,6 +414,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onClipSelected(uri: Uri, knownDisplayName: String? = null) {
         val context = getApplication<Application>()
         val displayName = knownDisplayName ?: queryDisplayName(context, uri) ?: "clip.mcraw"
+        if (displayName.lowercase().endsWith(".dng")) {
+            onDngSelected(uri, displayName)
+            return
+        }
 
         activePreviewJob?.cancel()
         activePreviewJob = null
@@ -378,7 +425,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 currentScreen = AppScreen.EDITOR,
-                selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null),
+                selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null, isDng = false),
                 isInspectingClip = true,
                 previewBitmap = null,
                 previewFrameIndex = 0,
@@ -387,7 +434,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 externalGcsv = null,
                 errorMessage = null,
                 lastSummary = null,
+                lastPhotoSummary = null,
                 exportProgress = null,
+                denoisedDngImage = null,
+                useAiDenoisedResult = false,
             )
         }
 
@@ -407,6 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             uri = uri,
                             displayName = displayName,
                             info = info,
+                            isDng = false,
                         ),
                         isInspectingClip = false,
                         errorMessage = null,
@@ -425,6 +476,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             displayName = displayName,
                             info = null,
                             probeError = message,
+                            isDng = false,
+                        ),
+                        isInspectingClip = false,
+                        previewError = message,
+                        errorMessage = message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun onDngSelected(uri: Uri, knownDisplayName: String? = null) {
+        val context = getApplication<Application>()
+        val displayName = knownDisplayName ?: queryDisplayName(context, uri) ?: "photo.dng"
+
+        activePreviewJob?.cancel()
+        activePreviewJob = null
+
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.EDITOR,
+                selectedClip = SelectedClip(uri = uri, displayName = displayName, info = null, isDng = true),
+                isInspectingClip = true,
+                previewBitmap = null,
+                previewFrameIndex = 0,
+                previewError = null,
+                isRenderingPreview = false,
+                externalGcsv = null,
+                errorMessage = null,
+                lastSummary = null,
+                lastPhotoSummary = null,
+                exportProgress = null,
+                // Reset per-photo develop sliders cleanly when loading a new DNG
+                photoExposureEv = 0f,
+                wbTempOffset = 0f,
+                wbTintOffset = 0f,
+                photoContrast = 0f,
+                photoHighlights = 0f,
+                photoShadows = 0f,
+                photoSaturation = 0f,
+                denoisedDngImage = null,
+                useAiDenoisedResult = false,
+                rawNindProgressFraction = 0f,
+                rawNindProgressText = "",
+            )
+        }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { DngParser.parse(context.contentResolver, uri) }
+            }
+            result.onSuccess { dng ->
+                _uiState.update {
+                    it.copy(
+                        selectedClip = SelectedClip(
+                            uri = uri,
+                            displayName = displayName,
+                            info = dng.containerInfo,
+                            isDng = true,
+                            dngImage = dng,
+                        ),
+                        isInspectingClip = false,
+                        errorMessage = null,
+                    )
+                }
+                refreshPreview()
+            }.onFailure { err ->
+                val message = err.message ?: "Failed to decode .dng RAW image"
+                _uiState.update {
+                    it.copy(
+                        selectedClip = SelectedClip(
+                            uri = uri,
+                            displayName = displayName,
+                            info = null,
+                            probeError = message,
+                            isDng = true,
                         ),
                         isInspectingClip = false,
                         previewError = message,
@@ -465,14 +592,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
             chromaDenoiseEnabled = snapshot.chromaDenoiseEnabled,
             chromaDenoiseStrength = snapshot.chromaDenoiseStrength,
-            temporalDenoiseEnabled = snapshot.temporalDenoiseEnabled,
+            temporalDenoiseEnabled = if (clip.isDng) false else snapshot.temporalDenoiseEnabled,
             temporalDenoiseStrength = snapshot.temporalDenoiseStrength,
             temporalSharpness = snapshot.temporalSharpness,
             motionCompensationEnabled = snapshot.motionCompensationEnabled,
+            exposureOffsetEv = if (clip.isDng) snapshot.photoExposureEv else 0f,
             dcpProfile = snapshot.dcpProfile,
             cubeLut = snapshot.cubeLut,
             lutIntensity = snapshot.lutIntensity,
             previewViewTransform = snapshot.previewRec709View,
+            wbTempOffset = if (clip.isDng) snapshot.wbTempOffset else 0f,
+            wbTintOffset = if (clip.isDng) snapshot.wbTintOffset else 0f,
+            photoAdjustEnabled = clip.isDng,
+            photoContrast = if (clip.isDng) snapshot.photoContrast else 0f,
+            photoHighlights = if (clip.isDng) snapshot.photoHighlights else 0f,
+            photoShadows = if (clip.isDng) snapshot.photoShadows else 0f,
+            photoSaturation = if (clip.isDng) snapshot.photoSaturation else 0f,
         )
         val safeIdx = snapshot.previewFrameIndex.coerceIn(0, (info.frameCount - 1).coerceAtLeast(0))
 
@@ -480,12 +615,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activePreviewJob = viewModelScope.launch {
             try {
                 val bitmap = withContext(glPreviewDispatcher) {
-                    McrawPreviewRenderer.renderFrameBitmap(
-                        context = getApplication(),
-                        clipUri = clip.uri,
-                        frameIndex = safeIdx,
-                        settings = settings,
-                    )
+                    val activeDng = if (snapshot.useAiDenoisedResult && snapshot.denoisedDngImage != null) {
+                        snapshot.denoisedDngImage
+                    } else {
+                        clip.dngImage
+                    }
+                    if (clip.isDng && activeDng != null) {
+                        PhotoExporter.renderPreviewBitmap(
+                            context = getApplication(),
+                            dng = activeDng,
+                            baseSettings = settings,
+                            useDisplaySrgb = snapshot.previewRec709View,
+                        )
+                    } else {
+                        McrawPreviewRenderer.renderFrameBitmap(
+                            context = getApplication(),
+                            clipUri = clip.uri,
+                            frameIndex = safeIdx,
+                            settings = settings,
+                        )
+                    }
                 }
                 _uiState.update {
                     it.copy(
@@ -840,6 +989,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
+    // RAW Photo Develop Controls (.dng)
+    // -----------------------------------------------------------------------
+    fun setPhotoExposureEv(ev: Float) {
+        _uiState.update { it.copy(photoExposureEv = ev.coerceIn(-3f, 3f)) }
+    }
+
+    fun setWbTempOffset(value: Float) {
+        _uiState.update { it.copy(wbTempOffset = value.coerceIn(-1f, 1f)) }
+    }
+
+    fun setWbTintOffset(value: Float) {
+        _uiState.update { it.copy(wbTintOffset = value.coerceIn(-1f, 1f)) }
+    }
+
+    fun setPhotoContrast(value: Float) {
+        _uiState.update { it.copy(photoContrast = value.coerceIn(-1f, 1f)) }
+    }
+
+    fun setPhotoHighlights(value: Float) {
+        _uiState.update { it.copy(photoHighlights = value.coerceIn(-1f, 1f)) }
+    }
+
+    fun setPhotoShadows(value: Float) {
+        _uiState.update { it.copy(photoShadows = value.coerceIn(-1f, 1f)) }
+    }
+
+    fun setPhotoSaturation(value: Float) {
+        _uiState.update { it.copy(photoSaturation = value.coerceIn(-1f, 1f)) }
+    }
+
+    fun resetPhotoDevelop() {
+        _uiState.update {
+            it.copy(
+                photoExposureEv = 0f,
+                wbTempOffset = 0f,
+                wbTintOffset = 0f,
+                photoContrast = 0f,
+                photoHighlights = 0f,
+                photoShadows = 0f,
+                photoSaturation = 0f,
+            )
+        }
+        refreshPreview()
+    }
+
+    fun selectPhotoExportFormat(format: PhotoExportFormat) {
+        _uiState.update { it.copy(photoExportFormat = format) }
+    }
+
+    fun setJpegQuality(quality: Int) {
+        _uiState.update { it.copy(jpegQuality = quality.coerceIn(70, 100)) }
+    }
+
+    // -----------------------------------------------------------------------
     // Export
     // -----------------------------------------------------------------------
     fun suggestedOutputFilename(): String {
@@ -849,6 +1052,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?.replace(Regex("[^A-Za-z0-9_-]"), "_")
             ?.ifBlank { "rawcine" }
             ?: "rawcine"
+        if (snapshot.isDngActive) {
+            val fmt = snapshot.photoExportFormat
+            return when (fmt) {
+                PhotoExportFormat.JPEG -> "${baseName}_edited.jpg"
+                PhotoExportFormat.HDR10 -> "${baseName}_HDR10.jpg"
+                PhotoExportFormat.DNG -> "${baseName}_${snapshot.targetGamut.shortLabel.replace(".", "")}_edited.dng"
+            }
+        }
         val gamutTag = snapshot.targetGamut.shortLabel.replace(".", "")
         val curveTag = snapshot.logCurve.shortLabel.replace("-", "")
         return "${baseName}_${gamutTag}_${curveTag}_10bit.mp4"
@@ -866,6 +1077,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         activePreviewJob?.cancel()
         activePreviewJob = null
+
+        val activeDng = if (snapshot.useAiDenoisedResult && snapshot.denoisedDngImage != null) {
+            snapshot.denoisedDngImage
+        } else {
+            clip.dngImage
+        }
+        if (clip.isDng && activeDng != null) {
+            startPhotoExport(snapshot, clip.displayName, activeDng, outputUri)
+            return
+        }
 
         val request = ExportRequest(
             inputUri = clip.uri,
@@ -947,9 +1168,279 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun startPhotoExport(
+        snapshot: MainUiState,
+        displayName: String,
+        dng: DngImage,
+        outputUri: Uri,
+    ) {
+        val settings = RenderSettings(
+            targetGamut = snapshot.targetGamut,
+            logCurve = snapshot.logCurve,
+            highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
+            highlightRecoveryStrength = snapshot.highlightRecoveryStrength,
+            denoiseEnabled = snapshot.denoiseEnabled,
+            lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
+            lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
+            chromaDenoiseEnabled = snapshot.chromaDenoiseEnabled,
+            chromaDenoiseStrength = snapshot.chromaDenoiseStrength,
+            temporalDenoiseEnabled = false,
+            exposureOffsetEv = snapshot.photoExposureEv,
+            dcpProfile = snapshot.dcpProfile,
+            cubeLut = snapshot.cubeLut,
+            lutIntensity = snapshot.lutIntensity,
+            wbTempOffset = snapshot.wbTempOffset,
+            wbTintOffset = snapshot.wbTintOffset,
+            photoAdjustEnabled = true,
+            photoContrast = snapshot.photoContrast,
+            photoHighlights = snapshot.photoHighlights,
+            photoShadows = snapshot.photoShadows,
+            photoSaturation = snapshot.photoSaturation,
+        )
+        val format = snapshot.photoExportFormat
+        val quality = snapshot.jpegQuality
+
+        _uiState.update {
+            it.copy(
+                isExporting = true,
+                isRenderingPreview = false,
+                errorMessage = null,
+                lastSummary = null,
+                lastPhotoSummary = null,
+                exportProgress = ExportProgress(phase = ExportPhase.ENCODING, currentFrame = 0, totalFrames = 1),
+            )
+        }
+
+        activeExportJob = viewModelScope.launch {
+            try {
+                val summary = withContext(glExportDispatcher) {
+                    PhotoExporter.exportPhoto(
+                        context = getApplication(),
+                        dng = dng,
+                        outputUri = outputUri,
+                        format = format,
+                        baseSettings = settings,
+                        jpegQuality = quality,
+                        sourceDisplayName = displayName,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgress = null,
+                        lastPhotoSummary = summary,
+                        errorMessage = null,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgress = null,
+                        errorMessage = "Photo export cancelled.",
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgress = null,
+                        errorMessage = t.message ?: "Photo export failed",
+                    )
+                }
+            }
+        }
+    }
+
     fun cancelExport() {
         activeExportJob?.cancel()
         activeExportJob = null
+    }
+
+    // -----------------------------------------------------------------------
+    // Darktable RawNIND AI RAW Denoiser (ONNX Runtime)
+    // -----------------------------------------------------------------------
+    fun setRawNindUseNnapi(enabled: Boolean) {
+        _uiState.update { it.copy(rawNindUseNnapi = enabled) }
+    }
+
+    fun downloadRawNindModel() {
+        if (_uiState.value.rawNindDownloading) return
+        val context = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                rawNindDownloading = true,
+                rawNindDownloadProgress = ModelDownloadProgress(0L, 31_056_425L, "Connecting..."),
+                errorMessage = null,
+            )
+        }
+        activeModelDownloadJob = viewModelScope.launch {
+            try {
+                val installed = RawNindModelStore.downloadOfficialModel(context) { progress ->
+                    _uiState.update { it.copy(rawNindDownloadProgress = progress) }
+                }
+                _uiState.update {
+                    it.copy(
+                        rawNindModelStatus = installed,
+                        rawNindDownloading = false,
+                        rawNindDownloadProgress = null,
+                        errorMessage = null,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        rawNindDownloading = false,
+                        rawNindDownloadProgress = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        rawNindDownloading = false,
+                        rawNindDownloadProgress = null,
+                        errorMessage = t.message ?: "Failed to download RawNIND model",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelRawNindDownload() {
+        activeModelDownloadJob?.cancel()
+        activeModelDownloadJob = null
+    }
+
+    fun importRawNindModelFromUri(uri: Uri) {
+        val context = getApplication<Application>()
+        val name = queryDisplayName(context, uri) ?: "model_bayer.onnx"
+        _uiState.update {
+            it.copy(
+                rawNindDownloading = true,
+                rawNindDownloadProgress = ModelDownloadProgress(0L, 1L, "Importing $name..."),
+                errorMessage = null,
+            )
+        }
+        activeModelDownloadJob = viewModelScope.launch {
+            try {
+                val installed = RawNindModelStore.importFromUri(
+                    context = context,
+                    resolver = context.contentResolver,
+                    uri = uri,
+                    displayName = name,
+                )
+                _uiState.update {
+                    it.copy(
+                        rawNindModelStatus = installed,
+                        rawNindDownloading = false,
+                        rawNindDownloadProgress = null,
+                        errorMessage = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        rawNindDownloading = false,
+                        rawNindDownloadProgress = null,
+                        errorMessage = t.message ?: "Failed to import ONNX model",
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteRawNindModel() {
+        if (_uiState.value.rawNindIsRunning) return
+        activeModelDownloadJob?.cancel()
+        RawNindModelStore.deleteModel(getApplication())
+        val wasUsing = _uiState.value.useAiDenoisedResult
+        _uiState.update {
+            it.copy(
+                rawNindModelStatus = RawNindModelStatus.Missing,
+                denoisedDngImage = null,
+                useAiDenoisedResult = false,
+            )
+        }
+        if (wasUsing) refreshPreview()
+    }
+
+    fun runRawNindDenoise() {
+        val snapshot = _uiState.value
+        val dng = snapshot.selectedClip?.dngImage ?: return
+        val status = snapshot.rawNindModelStatus as? RawNindModelStatus.Installed ?: return
+        if (snapshot.rawNindIsRunning || snapshot.isExporting) return
+
+        activeRawNindJob?.cancel()
+        _uiState.update {
+            it.copy(
+                rawNindIsRunning = true,
+                rawNindProgressFraction = 0f,
+                rawNindProgressText = "Preparing Bayer RAW tiles...",
+                errorMessage = null,
+            )
+        }
+
+        val useNnapi = snapshot.rawNindUseNnapi
+        activeRawNindJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    RawNindDenoiser.denoiseDng(
+                        dng = dng,
+                        modelFile = status.file,
+                        useNnapi = useNnapi,
+                    ) { progress ->
+                        _uiState.update {
+                            it.copy(
+                                rawNindProgressFraction = progress.fraction,
+                                rawNindProgressText = "Tile ${progress.completedTiles}/${progress.totalTiles} · ${progress.providerLabel}",
+                            )
+                        }
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        rawNindIsRunning = false,
+                        rawNindProgressFraction = 1f,
+                        rawNindProgressText = "",
+                        rawNindProviderUsed = result.providerLabel,
+                        rawNindLastElapsedSec = result.elapsedSec,
+                        denoisedDngImage = result.denoisedDng,
+                        useAiDenoisedResult = true,
+                        errorMessage = null,
+                    )
+                }
+                refreshPreview()
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        rawNindIsRunning = false,
+                        rawNindProgressFraction = 0f,
+                        rawNindProgressText = "",
+                        errorMessage = "AI RAW denoise cancelled.",
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        rawNindIsRunning = false,
+                        rawNindProgressFraction = 0f,
+                        rawNindProgressText = "",
+                        errorMessage = t.message ?: "RawNIND denoising failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelRawNindDenoise() {
+        activeRawNindJob?.cancel()
+        activeRawNindJob = null
+    }
+
+    fun toggleUseAiDenoisedResult(enabled: Boolean) {
+        if (_uiState.value.denoisedDngImage == null && enabled) return
+        _uiState.update { it.copy(useAiDenoisedResult = enabled) }
+        refreshPreview()
     }
 
     fun dismissError() {
@@ -967,6 +1458,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         activeExportJob?.cancel()
         activePreviewJob?.cancel()
+        activeModelDownloadJob?.cancel()
+        activeRawNindJob?.cancel()
         McrawNativeReader.clearStagedCache(getApplication<Application>().cacheDir)
         glPreviewDispatcher.close()
         glPreviewExecutor.shutdown()

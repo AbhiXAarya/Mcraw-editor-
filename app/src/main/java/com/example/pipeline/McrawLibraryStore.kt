@@ -12,6 +12,7 @@ data class LibraryClipItem(
     val sizeBytes: Long,
     val lastModifiedMs: Long,
     val folderLabel: String = "",
+    val isDng: Boolean = false,
 )
 
 /**
@@ -129,19 +130,25 @@ object McrawLibraryStore {
                             depth = depth + 1,
                             out = out,
                         )
-                    } else if (name.lowercase().endsWith(".mcraw")) {
-                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else -1L
-                        val mod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
-                        out.add(
-                            LibraryClipItem(
-                                uri = docUri,
-                                displayName = name,
-                                sizeBytes = size,
-                                lastModifiedMs = mod,
-                                folderLabel = relativeFolder,
+                    } else {
+                        val lower = name.lowercase()
+                        val isMcraw = lower.endsWith(".mcraw")
+                        val isDng = lower.endsWith(".dng")
+                        if (isMcraw || isDng) {
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else -1L
+                            val mod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                            out.add(
+                                LibraryClipItem(
+                                    uri = docUri,
+                                    displayName = name,
+                                    sizeBytes = size,
+                                    lastModifiedMs = mod,
+                                    folderLabel = relativeFolder,
+                                    isDng = isDng,
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }

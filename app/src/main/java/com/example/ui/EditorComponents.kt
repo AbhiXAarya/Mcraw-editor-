@@ -181,10 +181,11 @@ fun FramePreviewCard(
                 ) {
                     Text(
                         text = stringResource(
-                            if (state.previewRec709View) {
-                                R.string.label_preview_view
-                            } else {
-                                R.string.label_preview_log
+                            when {
+                                state.isDngActive && state.previewRec709View -> R.string.label_preview_srgb
+                                state.isDngActive -> R.string.label_preview_raw_log
+                                state.previewRec709View -> R.string.label_preview_view
+                                else -> R.string.label_preview_log
                             },
                         ),
                         style = MaterialTheme.typography.labelSmall,
@@ -236,7 +237,11 @@ fun FramePreviewCard(
                         strokeWidth = 2.5.dp,
                     )
                     Text(
-                        text = "Reading .mcraw headers & gyro...",
+                        text = if (state.isDngActive) {
+                            "Decoding .dng RAW image..."
+                        } else {
+                            "Reading .mcraw headers & gyro..."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -901,28 +906,29 @@ fun AdvancedDenoiseCard(
                     sliderTestTag = "chroma_nr_slider",
                 )
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                if (!state.isDngActive) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                // Multi-Frame Temporal NR + Sharpness trade-off (fewer frames = sharper, more noise)
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ToggleSliderControl(
-                        title = stringResource(R.string.label_temporal_nr),
-                        subtitle = stringResource(R.string.desc_temporal_nr),
-                        checked = state.temporalDenoiseEnabled,
-                        onCheckedChange = onTemporalToggle,
-                        sliderValue = state.temporalDenoiseStrength,
-                        onSliderChange = onTemporalStrength,
-                        onValueChangeFinished = onSliderCommit,
-                        sliderLabel = "TEMPORAL BLEND",
-                        switchTestTag = "temporal_nr_switch",
-                        sliderTestTag = "temporal_nr_slider",
-                    )
+                    // Multi-Frame Temporal NR + Sharpness trade-off (fewer frames = sharper, more noise)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ToggleSliderControl(
+                            title = stringResource(R.string.label_temporal_nr),
+                            subtitle = stringResource(R.string.desc_temporal_nr),
+                            checked = state.temporalDenoiseEnabled,
+                            onCheckedChange = onTemporalToggle,
+                            sliderValue = state.temporalDenoiseStrength,
+                            onSliderChange = onTemporalStrength,
+                            onValueChangeFinished = onSliderCommit,
+                            sliderLabel = "TEMPORAL BLEND",
+                            switchTestTag = "temporal_nr_switch",
+                            sliderTestTag = "temporal_nr_slider",
+                        )
 
-                    AnimatedVisibility(
-                        visible = state.temporalDenoiseEnabled,
-                        enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
-                        exit = fadeOut() + shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)),
-                    ) {
+                        AnimatedVisibility(
+                            visible = state.temporalDenoiseEnabled,
+                            enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+                            exit = fadeOut() + shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+                        ) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -1032,6 +1038,7 @@ fun AdvancedDenoiseCard(
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -1365,7 +1372,7 @@ fun SettingsBottomSheet(
                 title = stringResource(R.string.label_library_folder),
                 description = stringResource(R.string.desc_library_folder),
                 valueText = state.libraryFolderName?.let {
-                    "$it (${state.libraryClips.size} .mcraw clips)"
+                    "$it (${state.libraryClips.size} RAW/DNG files)"
                 } ?: stringResource(R.string.hint_library_folder_none),
                 isConfigured = state.libraryFolderUri != null,
                 accentSecondary = true,

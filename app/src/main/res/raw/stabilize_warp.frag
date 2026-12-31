@@ -58,6 +58,23 @@ uniform vec3 uLut3dDomainMin;
 uniform vec3 uLut3dDomainMax;
 uniform float uLut3dIntensity; // 0.0 .. 1.0
 
+// RAW Photo Develop controls (neutral / 0 for .mcraw video!)
+uniform int uPhotoAdjustEnabled;
+uniform float uContrast;      // -1.0 .. 1.0
+uniform float uHighlights;    // -1.0 .. 1.0
+uniform float uShadows;       // -1.0 .. 1.0
+uniform float uSaturation;    // -1.0 .. 1.0
+uniform mat3 uWorkingToOutputGamut; // Identity for video/DNG; Working->sRGB for JPEG; Working->BT.2020 for HDR10
+// Output mode:
+//   0 = Video Log/HLG/Preview (legacy default)
+//   1 = SDR sRGB (JPEG & Ultra HDR base)
+//   2 = HDR10 SMPTE ST 2084 PQ (BT.2020, 1.0 = 203 nits diffuse white)
+//   3 = Linear 16-bit High Byte (DNG export pass A)
+//   4 = Linear 16-bit Low Byte  (DNG export pass B)
+//   5 = Ultra HDR Gainmap ratio (log2(hdr / sdr) normalized [0..log2(maxRatio)])
+uniform int uPhotoOutputMode;
+uniform float uLinearMaxValue; // Full-scale linear ceiling for DNG (e.g. 1.0 or 4.0) / Gainmap maxRatio (e.g. 4.0)
+
 // ---------------------------------------------------------------------------
 // Rolling-shutter homography interpolation & fisheye distortion warp
 // ---------------------------------------------------------------------------
@@ -575,6 +592,84 @@ vec3 applyPreviewViewCurve(vec3 linearRgb) {
     return pow(clamp(mapped * 1.18, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
 }
 
+// Photo develop tone shaping in linear light (highlights, shadows, contrast, saturation)
+vec3 applyPhotoToneAdjust(vec3 linearRgb) {
+    vec3 c = max(linearRgb, vec3(0.0));
+    float y = max(dot(c, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+
+    // Smooth shadows lift/crush (concentrated below mid-grey)
+    if (abs(uShadows) > 0.001) {
+        float shadowMask = pow(clamp(1.0 - y / (y + 0.22), 0.0, 1.0), 1.6);
+        float shadowMul = pow(2.0, uShadows * 1.45 * shadowMask);
+        c *= shadowMul;
+        y = max(dot(c, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+    }
+
+    // Smooth highlights recovery/boost (concentrated above mid-grey)
+    if (abs(uHighlights) > 0.001) {
+        float highMask = smoothstep(0.18, 1.6, y);
+        float highMul = pow(2.0, uHighlights * 1.50 * highMask);
+        c *= highMul;
+    }
+
+    // Pivot contrast around 0.18 linear mid-grey (log-domain symmetric feel)
+    if (abs(uContrast) > 0.001) {
+        float power = pow(2.0, uContrast * 0.75);
+        c = 0.18 * pow(max(c / 0.18, vec3(1e-6)), vec3(power));
+    }
+
+    // Perceptual saturation around BT.2020 luminance
+    if (abs(uSaturation) > 0.001) {
+        float l = dot(c, vec3(0.2627, 0.6780, 0.0593));
+        float satScale = max(0.0, 1.0 + uSaturation);
+        c = max(mix(vec3(l), c, satScale), vec3(0.0));
+    }
+
+    return max(c, vec3(0.0));
+}
+
+// Filmic highlight rolloff before sRGB display encoding so raw skies roll off cleanly
+vec3 toneMapSdrFilmic(vec3 linearRgb) {
+    const float whitePoint = 4.5;
+    vec3 x = max(linearRgb, vec3(0.0));
+    vec3 mapped = (x * (1.0 + x / (whitePoint * whitePoint))) / (1.0 + x);
+    return clamp(mapped, vec3(0.0), vec3(1.0));
+}
+
+// Official IEC 61966-2-1 sRGB OETF
+float encodeSrgbChannel(float c) {
+    float x = clamp(c, 0.0, 1.0);
+    return (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.4) - 0.055);
+}
+
+vec3 encodeSrgb(vec3 linearSrgb) {
+    return vec3(
+        encodeSrgbChannel(linearSrgb.r),
+        encodeSrgbChannel(linearSrgb.g),
+        encodeSrgbChannel(linearSrgb.b)
+    );
+}
+
+// Official SMPTE ST 2084 PQ OETF (per ITU-R BT.2408: 1.0 linear = 203 nits diffuse white, max 10000 nits)
+float encodePqChannel(float linearScene) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    float nitsNorm = clamp((max(linearScene, 0.0) * 203.0) / 10000.0, 0.0, 1.0);
+    float y = pow(nitsNorm, m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+vec3 encodePq(vec3 linearRec2020) {
+    return vec3(
+        encodePqChannel(linearRec2020.r),
+        encodePqChannel(linearRec2020.g),
+        encodePqChannel(linearRec2020.b)
+    );
+}
+
 void main() {
     vec2 srcUv = warpUv(vUv);
 
@@ -592,6 +687,59 @@ void main() {
         }
         // Independent spatial Luminance + Chroma bilateral NR cleans residual grain & blotches
         linearRgb = applySpatialDenoise(linearRgb, srcUv);
+    }
+
+    if (uPhotoAdjustEnabled != 0) {
+        linearRgb = applyPhotoToneAdjust(linearRgb);
+    }
+
+    // Specialized RAW photo export modes (JPEG sRGB, HDR10 PQ, 16-bit Linear DNG, Ultra HDR Gainmap)
+    if (uPhotoOutputMode == 3) {
+        // 16-bit Linear DNG export — High Byte pass
+        float invMax = 1.0 / max(uLinearMaxValue, 1e-4);
+        vec3 scaled = clamp(linearRgb * invMax, vec3(0.0), vec3(1.0));
+        vec3 q = floor(scaled * 65535.0 + 0.5);
+        vec3 hi = floor(q / 256.0) / 255.0;
+        fragColor = vec4(hi, 1.0);
+        return;
+    } else if (uPhotoOutputMode == 4) {
+        // 16-bit Linear DNG export — Low Byte pass
+        float invMax = 1.0 / max(uLinearMaxValue, 1e-4);
+        vec3 scaled = clamp(linearRgb * invMax, vec3(0.0), vec3(1.0));
+        vec3 q = floor(scaled * 65535.0 + 0.5);
+        vec3 lo = mod(q, 256.0) / 255.0;
+        fragColor = vec4(lo, 1.0);
+        return;
+    } else if (uPhotoOutputMode == 5) {
+        // Ultra HDR Gainmap ratio: log2(HDR_linear / SDR_linear) normalized to [0..log2(maxRatio)]
+        vec3 linOut = max(uWorkingToOutputGamut * linearRgb, vec3(0.0));
+        vec3 sdrLin = max(toneMapSdrFilmic(linOut), vec3(0.0));
+        float maxRatio = max(uLinearMaxValue, 2.0);
+        vec3 ratio = (linOut + vec3(0.0001)) / (sdrLin + vec3(0.0001));
+        vec3 logGain = log2(clamp(ratio, vec3(1.0), vec3(maxRatio))) / log2(maxRatio);
+        fragColor = vec4(clamp(logGain, vec3(0.0), vec3(1.0)), 1.0);
+        return;
+    } else if (uPhotoOutputMode == 1) {
+        // SDR sRGB display output (JPEG & Ultra HDR base)
+        vec3 linSrgb = max(uWorkingToOutputGamut * linearRgb, vec3(0.0));
+        vec3 encodedSrgb = encodeSrgb(toneMapSdrFilmic(linSrgb));
+        if (uLut3dEnabled != 0 && uLut3dIntensity > 0.001) {
+            vec3 logBasis = clamp(applyTransferCurve(linearRgb), vec3(0.0), vec3(1.0));
+            vec3 span = max(uLut3dDomainMax - uLut3dDomainMin, vec3(1e-5));
+            vec3 normCoord = clamp((logBasis - uLut3dDomainMin) / span, vec3(0.0), vec3(1.0));
+            float scale = (uLut3dSize - 1.0) / max(uLut3dSize, 1.0);
+            float offset = 0.5 / max(uLut3dSize, 1.0);
+            vec3 lutRgb = texture(uLut3dTex, normCoord * scale + offset).rgb;
+            encodedSrgb = clamp(mix(encodedSrgb, lutRgb, uLut3dIntensity), vec3(0.0), vec3(1.0));
+        }
+        fragColor = vec4(encodedSrgb, 1.0);
+        return;
+    } else if (uPhotoOutputMode == 2) {
+        // HDR10 SMPTE ST 2084 PQ BT.2020 output
+        vec3 lin2020 = max(uWorkingToOutputGamut * linearRgb, vec3(0.0));
+        vec3 encodedPq = encodePq(lin2020);
+        fragColor = vec4(clamp(encodedPq, vec3(0.0), vec3(1.0)), 1.0);
+        return;
     }
 
     vec3 encoded;
