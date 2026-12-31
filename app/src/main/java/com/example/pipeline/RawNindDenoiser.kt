@@ -11,6 +11,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.ShortBuffer
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -34,27 +35,18 @@ data class RawNindResult(
 )
 
 /**
- * Tiled ONNX Runtime inference engine for Darktable's official RawNIND UtNet2 Bayer denoiser
- * (`model_bayer.onnx`, GPL-3.0).
+ * Memory-efficient tiled ONNX Runtime inference engine for Darktable's official RawNIND
+ * UtNet2 Bayer denoiser (`model_bayer.onnx`, GPL-3.0).
  *
- * Pipeline matches `darktable-org/darktable-ai` exactly:
- *  1. Normalizes raw CFA samples using per-site `blackLevel` and `whiteLevel` -> `[0, 1]`
- *     (no white balance multipliers are applied before inference).
- *  2. Aligns any Bayer pattern (`RGGB`, `GRBG`, `GBRG`, `BGGR`) to canonical `RGGB` via exact
- *     `(phaseShiftX, phaseShiftY)` read offset with mirror padding at sensor borders.
- *  3. Packs 4-channel Bayer tensor `float32 [1, 4, T, T]` (`[R, G1, G2, B]`).
- *  4. Runs ONNX Runtime (`NNAPI` for MediaTek APU/GPU when enabled and supported, else XNNPACK/CPU).
- *  5. Receives 2x upsampled denoised camera RGB `float32 [1, 3, 2T, 2T]`.
- *  6. Applies scalar mean-matching gain correction (`matchMean`) per tile to preserve exposure.
- *  7. Blends overlapping tiles using a smooth raised-cosine (Hann) feather window directly in
- *     native-heap buffers to stay comfortably inside mobile RAM limits (e.g., Vivo T3 8 GB).
- *  8. Outputs a pre-WB 16-bit LinearRaw [DngImage] (`GL_RGBA16UI`) preserving original DNG
- *     white balance, color matrices, forward matrices, and EXIF metadata so RawCine's existing
- *     Develop sliders and JPEG / HDR10 / 16-bit DNG exporters work seamlessly on top.
+ * Eliminates full-frame float accumulation buffers (`accumRgb` + `accumWeight`, previously ~192 MB
+ * at 4096×3072) by feather-blending overlapping tiles directly into the single output `GL_RGBA16UI`
+ * buffer using exact neighbor-overlap spans and the alpha channel as a zero-overhead written mask.
  */
 object RawNindDenoiser {
 
-    private const val MAX_AI_LONG_EDGE = 4096 // Matches PhotoExporter max export edge; keeps RAM safe on 50 MP DNGs
+    private const val MAX_AI_LONG_EDGE_LARGE_HEAP = 4096 // ~96 MB RGBA16 at 4:3
+    private const val MAX_AI_LONG_EDGE_COMPACT_HEAP = 3072
+    private const val LARGE_HEAP_THRESHOLD_BYTES = 380L * 1024L * 1024L
     private const val DEFAULT_DYNAMIC_TILE = 256
     private const val MIN_GAIN_SCALE = 0.50f
     private const val MAX_GAIN_SCALE = 2.00f
@@ -73,8 +65,15 @@ object RawNindDenoiser {
         }
 
         val startMs = System.currentTimeMillis()
-        // Downsample ultra-high-res (e.g. 50 MP) sensor arrays to <= 4096 long edge preserving Bayer phase
-        val workingDng = DngParser.downsampleForMaxSize(dng, MAX_AI_LONG_EDGE)
+        val maxHeap = Runtime.getRuntime().maxMemory()
+        val maxLongEdge = if (maxHeap >= LARGE_HEAP_THRESHOLD_BYTES) {
+            MAX_AI_LONG_EDGE_LARGE_HEAP
+        } else {
+            MAX_AI_LONG_EDGE_COMPACT_HEAP
+        }
+
+        // Downsample ultra-high-res (e.g. 50 MP) sensor arrays preserving exact Bayer phase
+        val workingDng = DngParser.downsampleForMaxSize(dng, maxLongEdge)
         val rawBuf = workingDng.rawBayer16
             ?: error("Missing Bayer buffer after preparing DNG")
         val width = workingDng.width and 1.inv()
@@ -107,7 +106,7 @@ object RawNindDenoiser {
                 DEFAULT_DYNAMIC_TILE
             }
 
-            // Detect overlap margin in quad-pixels (e.g. 64 for 512 tile, 32 for 256 tile)
+            // Nominal overlap margin in quad-pixels (64 for 512 tile, 32 for 256 tile)
             val overlapX = (tileW / 8).coerceIn(16, 64).coerceAtMost(tileW / 4)
             val overlapY = (tileH / 8).coerceIn(16, 64).coerceAtMost(tileH / 4)
             val stepX = (tileW - overlapX).coerceAtLeast(16)
@@ -119,21 +118,12 @@ object RawNindDenoiser {
 
             val outTileW = tileW * 2
             val outTileH = tileH * 2
-            val outOverlapX = overlapX * 2
-            val outOverlapY = overlapY * 2
 
-            // Precompute 1D feather ramps for seamless overlapping tile reconstruction
-            val featherX = buildFeatherWeights(outTileW, outOverlapX)
-            val featherY = buildFeatherWeights(outTileH, outOverlapY)
-
-            // Native-heap float accumulation buffers (avoids Java heap OOM on 12–16 MP stills)
+            // Single direct RGBA16UI output buffer — no 192 MB float accumulator buffers needed.
+            // Alpha = 0 marks untouched pixels; alpha = 65535 marks pixels already written by a tile.
             val pixelCount = width * height
-            val accumRgbBuf = ByteBuffer.allocateDirect(pixelCount * 3 * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
-            val accumWeightBuf = ByteBuffer.allocateDirect(pixelCount * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
+            val rgba16Buf = allocateRgba16Buffer(pixelCount)
+            val outShorts = rgba16Buf.asShortBuffer()
 
             val inputPlaneSize = tileW * tileH
             val inputBuffer = ByteBuffer.allocateDirect(4 * inputPlaneSize * 4)
@@ -158,8 +148,16 @@ object RawNindDenoiser {
             onProgress(RawNindProgress(0, totalTiles, providerLabel, 0f))
 
             for ((iy, qy0) in tileOriginsY.withIndex()) {
+                val prevTileEndY = if (iy > 0) (tileOriginsY[iy - 1] + tileH) * 2 + shiftY else 0
+                val curDyBase = qy0 * 2 + shiftY
+                val topOverlapPx = if (iy > 0) (prevTileEndY - curDyBase).coerceIn(0, outTileH) else 0
+
                 for ((ix, qx0) in tileOriginsX.withIndex()) {
                     currentCoroutineContext().ensureActive()
+
+                    val prevTileEndX = if (ix > 0) (tileOriginsX[ix - 1] + tileW) * 2 + shiftX else 0
+                    val curDxBase = qx0 * 2 + shiftX
+                    val leftOverlapPx = if (ix > 0) (prevTileEndX - curDxBase).coerceIn(0, outTileW) else 0
 
                     var inSum = 0.0
                     var inValidCount = 0
@@ -202,24 +200,23 @@ object RawNindDenoiser {
                     inputBuffer.position(0)
 
                     // 2. Run ONNX Runtime inference on tile
-                    var actualOutW = outTileW
-                    var actualOutH = outTileH
                     OnnxTensor.createTensor(env, inputBuffer, inputShape).use { inTensor ->
                         ortSession.run(mapOf(inputName to inTensor)).use { results ->
                             val outTensor = results[0] as? OnnxTensor
                                 ?: error("Unexpected output tensor type from RawNIND model")
                             val outInfo = outTensor.info
-                            if (outInfo.shape.size == 4) {
-                                actualOutH = outInfo.shape[2].toInt()
-                                actualOutW = outInfo.shape[3].toInt()
-                            }
+                            val actualOutH = if (outInfo.shape.size == 4) outInfo.shape[2].toInt() else outTileH
+                            val actualOutW = if (outInfo.shape.size == 4) outInfo.shape[3].toInt() else outTileW
                             val outBuf: FloatBuffer = outTensor.floatBuffer
                             outBuf.position(0)
                             val expectedCount = 3 * actualOutW * actualOutH
                             if (expectedCount == outArray.size) {
                                 outBuf.get(outArray)
                             } else {
-                                error("Unexpected RawNIND output size: ${outActualDesc(outInfo.shape)} (expected 1x3x${outTileH}x${outTileW})")
+                                error(
+                                    "Unexpected RawNIND output size: ${outActualDesc(outInfo.shape)} " +
+                                        "(expected 1x3x${outTileH}x${outTileW})",
+                                )
                             }
                         }
                     }
@@ -227,14 +224,12 @@ object RawNindDenoiser {
                     // 3. Mean-matching scalar gain calibration (`matchMean`) across valid interior
                     var outSum = 0.0
                     var outValidCount = 0
-                    val dxBase = qx0 * 2 + shiftX
-                    val dyBase = qy0 * 2 + shiftY
                     for (oy in 0 until outTileH) {
-                        val dstY = dyBase + oy
+                        val dstY = curDyBase + oy
                         if (dstY !in 0 until height) continue
                         val oRow = oy * outTileW
                         for (ox in 0 until outTileW) {
-                            val dstX = dxBase + ox
+                            val dstX = curDxBase + ox
                             if (dstX !in 0 until width) continue
                             val oi = oRow + ox
                             outSum += (outArray[outROff + oi] + outArray[outGOff + oi] + outArray[outBOff + oi])
@@ -249,43 +244,48 @@ object RawNindDenoiser {
                         1.0f
                     }
 
-                    // 4. Feather-blend output tile back into sensor geometry coordinates
-                    val isLeftEdge = ix == 0
-                    val isRightEdge = ix == tileOriginsX.lastIndex
-                    val isTopEdge = iy == 0
-                    val isBottomEdge = iy == tileOriginsY.lastIndex
-
+                    // 4. Write & cosine feather-blend directly into RGBA16UI buffer in-place
                     for (oy in 0 until outTileH) {
-                        val dstY = dyBase + oy
+                        val dstY = curDyBase + oy
                         if (dstY !in 0 until height) continue
-                        val wy = when {
-                            isTopEdge && oy < outOverlapY -> 1f
-                            isBottomEdge && oy >= outTileH - outOverlapY -> 1f
-                            else -> featherY[oy]
+                        val wy = if (topOverlapPx > 0 && oy < topOverlapPx) {
+                            cosineRamp((oy + 0.5f) / topOverlapPx.toFloat())
+                        } else {
+                            1f
                         }
                         val oRow = oy * outTileW
                         val dstRow = dstY * width
 
                         for (ox in 0 until outTileW) {
-                            val dstX = dxBase + ox
+                            val dstX = curDxBase + ox
                             if (dstX !in 0 until width) continue
-                            val wx = when {
-                                isLeftEdge && ox < outOverlapX -> 1f
-                                isRightEdge && ox >= outTileW - outOverlapX -> 1f
-                                else -> featherX[ox]
+                            val wx = if (leftOverlapPx > 0 && ox < leftOverlapPx) {
+                                cosineRamp((ox + 0.5f) / leftOverlapPx.toFloat())
+                            } else {
+                                1f
                             }
-                            val w = max(1e-4f, wx * wy)
-                            val oi = oRow + ox
-                            val r = (outArray[outROff + oi] * gainScale).coerceIn(0f, 1f)
-                            val g = (outArray[outGOff + oi] * gainScale).coerceIn(0f, 1f)
-                            val b = (outArray[outBOff + oi] * gainScale).coerceIn(0f, 1f)
 
-                            val pIdx = dstRow + dstX
-                            val rgbIdx = pIdx * 3
-                            accumRgbBuf.put(rgbIdx, accumRgbBuf.get(rgbIdx) + r * w)
-                            accumRgbBuf.put(rgbIdx + 1, accumRgbBuf.get(rgbIdx + 1) + g * w)
-                            accumRgbBuf.put(rgbIdx + 2, accumRgbBuf.get(rgbIdx + 2) + b * w)
-                            accumWeightBuf.put(pIdx, accumWeightBuf.get(pIdx) + w)
+                            val oi = oRow + ox
+                            val curR = (outArray[outROff + oi] * gainScale).coerceIn(0f, 1f) * 65535f
+                            val curG = (outArray[outGOff + oi] * gainScale).coerceIn(0f, 1f) * 65535f
+                            val curB = (outArray[outBOff + oi] * gainScale).coerceIn(0f, 1f) * 65535f
+
+                            val dp = (dstRow + dstX) * 4
+                            val blend = min(wx, wy)
+                            if (blend < 0.9999f && outShorts.get(dp + 3).toInt() != 0) {
+                                val prevR = (outShorts.get(dp).toInt() and 0xFFFF).toFloat()
+                                val prevG = (outShorts.get(dp + 1).toInt() and 0xFFFF).toFloat()
+                                val prevB = (outShorts.get(dp + 2).toInt() and 0xFFFF).toFloat()
+                                val invB = 1f - blend
+                                outShorts.put(dp, (prevR * invB + curR * blend + 0.5f).toInt().coerceIn(0, 65535).toShort())
+                                outShorts.put(dp + 1, (prevG * invB + curG * blend + 0.5f).toInt().coerceIn(0, 65535).toShort())
+                                outShorts.put(dp + 2, (prevB * invB + curB * blend + 0.5f).toInt().coerceIn(0, 65535).toShort())
+                            } else {
+                                outShorts.put(dp, (curR + 0.5f).toInt().coerceIn(0, 65535).toShort())
+                                outShorts.put(dp + 1, (curG + 0.5f).toInt().coerceIn(0, 65535).toShort())
+                                outShorts.put(dp + 2, (curB + 0.5f).toInt().coerceIn(0, 65535).toShort())
+                            }
+                            outShorts.put(dp + 3, 65535.toShort())
                         }
                     }
 
@@ -295,28 +295,11 @@ object RawNindDenoiser {
                 }
             }
 
-            // 5. Normalize accumulated floats -> GL_RGBA16UI direct buffer (pre-WB camera RGB)
-            val rgba16Buf = ByteBuffer.allocateDirect(pixelCount * 8).order(ByteOrder.LITTLE_ENDIAN)
-            val outShorts = rgba16Buf.asShortBuffer()
-            for (p in 0 until pixelCount) {
-                val wSum = accumWeightBuf.get(p)
-                val rgbIdx = p * 3
-                val invW = if (wSum > 1e-6f) 1f / wSum else 0f
-                val r = (accumRgbBuf.get(rgbIdx) * invW).coerceIn(0f, 1f)
-                val g = (accumRgbBuf.get(rgbIdx + 1) * invW).coerceIn(0f, 1f)
-                val b = (accumRgbBuf.get(rgbIdx + 2) * invW).coerceIn(0f, 1f)
-                outShorts.put((r * 65535f + 0.5f).toInt().toShort())
-                outShorts.put((g * 65535f + 0.5f).toInt().toShort())
-                outShorts.put((b * 65535f + 0.5f).toInt().toShort())
-                outShorts.put(65535.toShort())
+            // Fill any 1-pixel border gaps caused by GRBG/GBRG/BGGR phase shift
+            if (shiftX != 0 || shiftY != 0) {
+                fillShiftedBorderEdges(outShorts, width, height)
             }
             rgba16Buf.position(0)
-
-            // If shiftX or shiftY was 1, edge pixel row/col of original sensor may have zero weight —
-            // fill any single-pixel border gaps by copying their nearest valid interior neighbor.
-            if (shiftX != 0 || shiftY != 0) {
-                fillShiftedBorder(outShorts, accumWeightBuf, width, height)
-            }
 
             val denoisedDng = workingDng.copy(
                 containerInfo = workingDng.containerInfo.copy(
@@ -339,6 +322,22 @@ object RawNindDenoiser {
                 providerLabel = providerLabel,
                 tileSizeQuad = tileW,
                 elapsedSec = totalElapsed,
+            )
+        }
+    }
+
+    private fun allocateRgba16Buffer(pixelCount: Int): ByteBuffer {
+        val totalBytes = pixelCount.toLong() * 8L
+        require(totalBytes <= Int.MAX_VALUE) {
+            "Image is too large for in-memory RAW denoising (${totalBytes / (1024 * 1024)} MB)"
+        }
+        return try {
+            ByteBuffer.allocateDirect(totalBytes.toInt()).order(ByteOrder.LITTLE_ENDIAN)
+        } catch (oom: OutOfMemoryError) {
+            throw IllegalStateException(
+                "Not enough memory to allocate ${totalBytes / (1024 * 1024)} MB output buffer. " +
+                    "Close background apps and try again.",
+                oom,
             )
         }
     }
@@ -376,7 +375,7 @@ object RawNindDenoiser {
     }
 
     private fun sampleNorm(
-        rawShorts: java.nio.ShortBuffer,
+        rawShorts: ShortBuffer,
         width: Int,
         sx: Int,
         sy: Int,
@@ -402,7 +401,6 @@ object RawNindDenoiser {
 
     private fun computeTileOrigins(totalSize: Int, tileSize: Int, step: Int): List<Int> {
         if (totalSize <= tileSize) {
-            // Center image inside a single padded tile for cleanest mirror borders
             return listOf(-(tileSize - totalSize) / 2)
         }
         val origins = ArrayList<Int>()
@@ -418,40 +416,41 @@ object RawNindDenoiser {
         return origins
     }
 
-    private fun buildFeatherWeights(size: Int, overlap: Int): FloatArray {
-        val weights = FloatArray(size) { 1f }
-        if (overlap <= 0) return weights
-        val ramp = min(overlap, size / 2)
-        for (i in 0 until ramp) {
-            val t = (i + 0.5f) / ramp.toFloat()
-            val w = (0.5f - 0.5f * cos(t * PI)).toFloat().coerceAtLeast(0.01f)
-            weights[i] = w
-            weights[size - 1 - i] = w
-        }
-        return weights
-    }
+    private fun cosineRamp(t: Float): Float =
+        (0.5f - 0.5f * cos(t.coerceIn(0f, 1f) * PI)).toFloat()
 
-    private fun fillShiftedBorder(
-        outShorts: java.nio.ShortBuffer,
-        accumWeight: FloatBuffer,
+    private fun fillShiftedBorderEdges(
+        outShorts: ShortBuffer,
         width: Int,
         height: Int,
     ) {
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val p = y * width + x
-                if (accumWeight.get(p) <= 1e-6f) {
-                    val nx = x.coerceIn(1, (width - 2).coerceAtLeast(0))
-                    val ny = y.coerceIn(1, (height - 2).coerceAtLeast(0))
-                    val np = (ny * width + nx) * 4
-                    val dp = p * 4
-                    outShorts.put(dp, outShorts.get(np))
-                    outShorts.put(dp + 1, outShorts.get(np + 1))
-                    outShorts.put(dp + 2, outShorts.get(np + 2))
-                    outShorts.put(dp + 3, 65535.toShort())
-                }
-            }
+        if (width < 2 || height < 2) return
+        // Only check the 1-pixel outer border rows and columns
+        for (x in 0 until width) {
+            copyIfUntouched(outShorts, width, x, 0, x.coerceIn(1, width - 2), 1)
+            copyIfUntouched(outShorts, width, x, height - 1, x.coerceIn(1, width - 2), height - 2)
         }
+        for (y in 0 until height) {
+            copyIfUntouched(outShorts, width, 0, y, 1, y.coerceIn(1, height - 2))
+            copyIfUntouched(outShorts, width, width - 1, y, width - 2, y.coerceIn(1, height - 2))
+        }
+    }
+
+    private fun copyIfUntouched(
+        outShorts: ShortBuffer,
+        width: Int,
+        x: Int,
+        y: Int,
+        srcX: Int,
+        srcY: Int,
+    ) {
+        val dp = (y * width + x) * 4
+        if (outShorts.get(dp + 3).toInt() != 0) return
+        val sp = (srcY * width + srcX) * 4
+        outShorts.put(dp, outShorts.get(sp))
+        outShorts.put(dp + 1, outShorts.get(sp + 1))
+        outShorts.put(dp + 2, outShorts.get(sp + 2))
+        outShorts.put(dp + 3, 65535.toShort())
     }
 
     private fun outActualDesc(shape: LongArray): String = shape.joinToString("x")
