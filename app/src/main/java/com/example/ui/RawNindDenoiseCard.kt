@@ -6,6 +6,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -17,11 +18,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material3.Button
@@ -47,6 +51,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.pipeline.RawNindAccelMode
 import com.example.pipeline.RawNindModelStatus
 import java.util.Locale
 
@@ -57,7 +62,8 @@ fun RawNindDenoiseCard(
     onCancelDownload: () -> Unit,
     onImportModel: () -> Unit,
     onDeleteModel: () -> Unit,
-    onSetUseNnapi: (Boolean) -> Unit,
+    onSelectAccelMode: (RawNindAccelMode) -> Unit,
+    onDismissError: () -> Unit,
     onRunDenoise: () -> Unit,
     onCancelDenoise: () -> Unit,
     onToggleUseResult: (Boolean) -> Unit,
@@ -72,12 +78,14 @@ fun RawNindDenoiseCard(
         state.rawNindDownloading -> "DOWNLOADING"
         hasResult && state.useAiDenoisedResult -> "APPLIED"
         hasResult -> "READY (OFF)"
+        state.rawNindError != null -> "ERROR"
         isInstalled -> "MODEL READY"
         else -> "NOT INSTALLED"
     }
     val badgeColor = when {
         state.rawNindIsRunning || state.rawNindDownloading -> MaterialTheme.colorScheme.primary
         hasResult && state.useAiDenoisedResult -> MaterialTheme.colorScheme.secondary
+        state.rawNindError != null -> MaterialTheme.colorScheme.error
         isInstalled -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -102,6 +110,56 @@ fun RawNindDenoiseCard(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        // Inline error box directly inside the card so errors are always visible immediately
+        AnimatedVisibility(
+            visible = state.rawNindError != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            state.rawNindError?.let { msg ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rawnind_error_banner"),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.testTag("rawnind_dismiss_error_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = stringResource(R.string.cd_dismiss_error),
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         if (state.rawNindDownloading) {
             val dl = state.rawNindDownloadProgress
@@ -287,7 +345,7 @@ fun RawNindDenoiseCard(
                 }
             }
 
-            // Acceleration mode selector
+            // Acceleration mode selector: Auto (XNNPACK) / CPU Safe / NNAPI (Beta)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = stringResource(R.string.label_rawnind_accel),
@@ -295,51 +353,45 @@ fun RawNindDenoiseCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    FilterChip(
-                        selected = state.rawNindUseNnapi,
-                        onClick = { onSetUseNnapi(true) },
-                        enabled = !state.rawNindIsRunning && !state.isExporting,
-                        label = {
-                            Text(
-                                text = stringResource(R.string.label_rawnind_auto_nnapi),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("rawnind_accel_nnapi_chip"),
-                    )
-                    FilterChip(
-                        selected = !state.rawNindUseNnapi,
-                        onClick = { onSetUseNnapi(false) },
-                        enabled = !state.rawNindIsRunning && !state.isExporting,
-                        label = {
-                            Text(
-                                text = stringResource(R.string.label_rawnind_cpu),
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("rawnind_accel_cpu_chip"),
-                    )
+                    RawNindAccelMode.entries.forEach { mode ->
+                        val selected = state.rawNindAccelMode == mode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectAccelMode(mode) },
+                            enabled = !state.rawNindIsRunning && !state.isExporting,
+                            label = {
+                                Text(
+                                    text = mode.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = if (mode == RawNindAccelMode.XNNPACK_FAST) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                selectedLabelColor = if (mode == RawNindAccelMode.XNNPACK_FAST) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("rawnind_accel_${mode.name.lowercase()}_chip"),
+                        )
+                    }
                 }
             }
 
-            // Live tile progress while running
+            // Live status & tile progress while running
             AnimatedVisibility(
                 visible = state.rawNindIsRunning,
                 enter = fadeIn(),
@@ -370,15 +422,26 @@ fun RawNindDenoiseCard(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
-                    LinearProgressIndicator(
-                        progress = { animTile },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .testTag("rawnind_run_progress"),
-                        strokeCap = StrokeCap.Round,
-                    )
+                    if (state.rawNindProgressFraction > 0f) {
+                        LinearProgressIndicator(
+                            progress = { animTile },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .testTag("rawnind_run_progress"),
+                            strokeCap = StrokeCap.Round,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .testTag("rawnind_run_progress"),
+                            strokeCap = StrokeCap.Round,
+                        )
+                    }
                 }
             }
 

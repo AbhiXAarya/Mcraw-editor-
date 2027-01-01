@@ -2,8 +2,10 @@ package com.example.pipeline
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
 import com.example.nativebridge.BayerPattern
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -12,10 +14,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.ShortBuffer
+import java.util.EnumSet
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+
+enum class RawNindAccelMode(val shortLabel: String) {
+    /** ARM64 NEON/dotprod accelerated XNNPACK backend — fastest & most reliable on Vivo T3 / Dimensity 7200. */
+    XNNPACK_FAST("Auto (XNNPACK)"),
+    /** Portable CPU-only with BASIC_OPT and no memory arena — lowest peak RAM & maximum compatibility. */
+    CPU_SAFE("CPU Safe"),
+    /** Experimental Android NNAPI with CPU_DISABLED fail-fast + automatic fallback to XNNPACK/CPU. */
+    NNAPI_EXP("NNAPI (Beta)"),
+}
 
 data class RawNindProgress(
     val completedTiles: Int,
@@ -38,9 +50,15 @@ data class RawNindResult(
  * Memory-efficient tiled ONNX Runtime inference engine for Darktable's official RawNIND
  * UtNet2 Bayer denoiser (`model_bayer.onnx`, GPL-3.0).
  *
- * Eliminates full-frame float accumulation buffers (`accumRgb` + `accumWeight`, previously ~192 MB
- * at 4096×3072) by feather-blending overlapping tiles directly into the single output `GL_RGBA16UI`
- * buffer using exact neighbor-overlap spans and the alpha channel as a zero-overhead written mask.
+ * Key stability fixes for mobile devices (including Vivo T3 / MediaTek Dimensity 7200):
+ *  - Uses XNNPACK (`addXnnpack`) as the default Auto backend instead of bare `addNnapi()`,
+ *    which stalls/hangs in MediaTek NNAPI compilation on `512×512 → 1024×1024` UtNet2 graphs.
+ *  - Disables ONNX Runtime's CPU memory arena & pattern pre-allocation and uses `BASIC_OPT`
+ *    so peak RAM stays far lower on large `512×512` tiles.
+ *  - Uses `NNAPIFlags.CPU_DISABLED` when NNAPI (Beta) is selected so unsupported ops fail fast
+ *    and fall back cleanly to XNNPACK/CPU instead of hanging at 0%.
+ *  - Eliminates separate 192 MB float accumulation buffers by feather-blending directly into
+ *    the single output `GL_RGBA16UI` buffer.
  */
 object RawNindDenoiser {
 
@@ -54,14 +72,15 @@ object RawNindDenoiser {
     suspend fun denoiseDng(
         dng: DngImage,
         modelFile: File,
-        useNnapi: Boolean,
+        accelMode: RawNindAccelMode,
+        onStatus: (String) -> Unit = {},
         onProgress: (RawNindProgress) -> Unit,
     ): RawNindResult {
         require(!dng.isLinearRgb && dng.rawBayer16 != null) {
             "RawNIND Bayer denoising requires a CFA Bayer .dng (this image is already LinearRaw RGB)."
         }
-        require(modelFile.exists() && modelFile.isFile) {
-            "RawNIND model file not found. Download or import model_bayer.onnx first."
+        require(modelFile.exists() && modelFile.isFile && modelFile.length() > 1024L) {
+            "RawNIND model file is missing or incomplete (${modelFile.length()} bytes). Re-download model_bayer.onnx."
         }
 
         val startMs = System.currentTimeMillis()
@@ -72,7 +91,7 @@ object RawNindDenoiser {
             MAX_AI_LONG_EDGE_COMPACT_HEAP
         }
 
-        // Downsample ultra-high-res (e.g. 50 MP) sensor arrays preserving exact Bayer phase
+        onStatus("Preparing Bayer RAW tiles...")
         val workingDng = DngParser.downsampleForMaxSize(dng, maxLongEdge)
         val rawBuf = workingDng.rawBayer16
             ?: error("Missing Bayer buffer after preparing DNG")
@@ -86,12 +105,18 @@ object RawNindDenoiser {
         val blackLevel = workingDng.frameInfo.blackLevel
         val whiteLevel = workingDng.frameInfo.whiteLevel
 
-        val env = OrtEnvironment.getEnvironment()
-        val (session, providerLabel) = createSession(env, modelFile, useNnapi)
+        onStatus("Loading model (${accelMode.shortLabel})...")
+        val env = try {
+            OrtEnvironment.getEnvironment()
+        } catch (t: Throwable) {
+            throw IllegalStateException("[ORT Init] Failed to start ONNX Runtime: ${t.message}", t)
+        }
+
+        val (session, providerLabel) = createSession(env, modelFile, accelMode, onStatus)
 
         session.use { ortSession ->
             val inputName = ortSession.inputNames.firstOrNull()
-                ?: error("ONNX model has no input tensor")
+                ?: error("[Model] ONNX model has no input tensor")
             val inputInfo = ortSession.inputInfo[inputName]?.info as? TensorInfo
             val declaredShape = inputInfo?.shape
 
@@ -119,21 +144,28 @@ object RawNindDenoiser {
             val outTileW = tileW * 2
             val outTileH = tileH * 2
 
-            // Single direct RGBA16UI output buffer — no 192 MB float accumulator buffers needed.
-            // Alpha = 0 marks untouched pixels; alpha = 65535 marks pixels already written by a tile.
+            onStatus("Allocating ${width}×${height} output buffer...")
             val pixelCount = width * height
             val rgba16Buf = allocateRgba16Buffer(pixelCount)
             val outShorts = rgba16Buf.asShortBuffer()
 
             val inputPlaneSize = tileW * tileH
-            val inputBuffer = ByteBuffer.allocateDirect(4 * inputPlaneSize * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
+            val inputBuffer = try {
+                ByteBuffer.allocateDirect(4 * inputPlaneSize * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+            } catch (oom: OutOfMemoryError) {
+                throw IllegalStateException("[Buffer Alloc] Out of memory allocating input tile buffer (${tileW}×${tileH}).", oom)
+            }
             val inputArray = FloatArray(4 * inputPlaneSize)
             val inputShape = longArrayOf(1L, 4L, tileH.toLong(), tileW.toLong())
 
             val outPlaneSize = outTileW * outTileH
-            val outArray = FloatArray(3 * outPlaneSize)
+            val outArray = try {
+                FloatArray(3 * outPlaneSize)
+            } catch (oom: OutOfMemoryError) {
+                throw IllegalStateException("[Buffer Alloc] Out of memory allocating output tile buffer (${outTileW}×${outTileH}).", oom)
+            }
 
             val rOff = 0
             val g1Off = inputPlaneSize
@@ -200,25 +232,39 @@ object RawNindDenoiser {
                     inputBuffer.position(0)
 
                     // 2. Run ONNX Runtime inference on tile
-                    OnnxTensor.createTensor(env, inputBuffer, inputShape).use { inTensor ->
-                        ortSession.run(mapOf(inputName to inTensor)).use { results ->
-                            val outTensor = results[0] as? OnnxTensor
-                                ?: error("Unexpected output tensor type from RawNIND model")
-                            val outInfo = outTensor.info
-                            val actualOutH = if (outInfo.shape.size == 4) outInfo.shape[2].toInt() else outTileH
-                            val actualOutW = if (outInfo.shape.size == 4) outInfo.shape[3].toInt() else outTileW
-                            val outBuf: FloatBuffer = outTensor.floatBuffer
-                            outBuf.position(0)
-                            val expectedCount = 3 * actualOutW * actualOutH
-                            if (expectedCount == outArray.size) {
-                                outBuf.get(outArray)
-                            } else {
-                                error(
-                                    "Unexpected RawNIND output size: ${outActualDesc(outInfo.shape)} " +
-                                        "(expected 1x3x${outTileH}x${outTileW})",
-                                )
+                    try {
+                        OnnxTensor.createTensor(env, inputBuffer, inputShape).use { inTensor ->
+                            ortSession.run(mapOf(inputName to inTensor)).use { results ->
+                                val outTensor = results[0] as? OnnxTensor
+                                    ?: error("[Output] Unexpected output tensor type from RawNIND model")
+                                val outInfo = outTensor.info
+                                val actualOutH = if (outInfo.shape.size == 4) outInfo.shape[2].toInt() else outTileH
+                                val actualOutW = if (outInfo.shape.size == 4) outInfo.shape[3].toInt() else outTileW
+                                val expectedCount = 3 * actualOutW * actualOutH
+                                val outBuf: FloatBuffer = outTensor.floatBuffer
+                                    ?: error("[Output] Model output tensor is not float32 (type=${outInfo.type})")
+                                outBuf.position(0)
+                                if (expectedCount == outArray.size && outBuf.remaining() >= expectedCount) {
+                                    outBuf.get(outArray, 0, expectedCount)
+                                } else {
+                                    error(
+                                        "[Output Shape] Got ${outActualDesc(outInfo.shape)} (${outBuf.remaining()} floats), " +
+                                            "expected 1x3x${outTileH}x${outTileW} (${outArray.size} floats).",
+                                    )
+                                }
                             }
                         }
+                    } catch (e: OrtException) {
+                        throw IllegalStateException(
+                            "[Inference ${completed + 1}/$totalTiles · $providerLabel] ${e.message}",
+                            e,
+                        )
+                    } catch (oom: OutOfMemoryError) {
+                        throw IllegalStateException(
+                            "[Inference ${completed + 1}/$totalTiles] Out of memory on $providerLabel. " +
+                                "Try CPU Safe mode or close background apps.",
+                            oom,
+                        )
                     }
 
                     // 3. Mean-matching scalar gain calibration (`matchMean`) across valid interior
@@ -295,7 +341,6 @@ object RawNindDenoiser {
                 }
             }
 
-            // Fill any 1-pixel border gaps caused by GRBG/GBRG/BGGR phase shift
             if (shiftX != 0 || shiftY != 0) {
                 fillShiftedBorderEdges(outShorts, width, height)
             }
@@ -329,13 +374,13 @@ object RawNindDenoiser {
     private fun allocateRgba16Buffer(pixelCount: Int): ByteBuffer {
         val totalBytes = pixelCount.toLong() * 8L
         require(totalBytes <= Int.MAX_VALUE) {
-            "Image is too large for in-memory RAW denoising (${totalBytes / (1024 * 1024)} MB)"
+            "[Buffer Alloc] Image is too large for in-memory RAW denoising (${totalBytes / (1024 * 1024)} MB)"
         }
         return try {
             ByteBuffer.allocateDirect(totalBytes.toInt()).order(ByteOrder.LITTLE_ENDIAN)
         } catch (oom: OutOfMemoryError) {
             throw IllegalStateException(
-                "Not enough memory to allocate ${totalBytes / (1024 * 1024)} MB output buffer. " +
+                "[Buffer Alloc] Not enough memory for ${totalBytes / (1024 * 1024)} MB output buffer. " +
                     "Close background apps and try again.",
                 oom,
             )
@@ -345,26 +390,62 @@ object RawNindDenoiser {
     private fun createSession(
         env: OrtEnvironment,
         modelFile: File,
-        useNnapi: Boolean,
+        accelMode: RawNindAccelMode,
+        onStatus: (String) -> Unit,
     ): Pair<OrtSession, String> {
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        if (useNnapi) {
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+        // 1. Try NNAPI (fail-fast with CPU_DISABLED so MediaTek HAL doesn't hang on mixed partitions)
+        if (accelMode == RawNindAccelMode.NNAPI_EXP) {
+            onStatus("Loading NNAPI session (Beta)...")
             try {
                 val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                    setCPUArenaAllocator(false)
+                    setMemoryPatternOptimization(false)
                     setIntraOpNumThreads(threads)
-                    addNnapi()
+                    addNnapi(EnumSet.of(NNAPIFlags.CPU_DISABLED, NNAPIFlags.USE_FP16))
                 }
-                return env.createSession(modelFile.absolutePath, opts) to "NNAPI (APU/GPU)"
+                return env.createSession(modelFile.absolutePath, opts) to "NNAPI (FP16)"
             } catch (_: Throwable) {
-                // MediaTek / OEM NNAPI drivers can reject specific ops; safely fall back to CPU/XNNPACK
+                onStatus("NNAPI unavailable, falling back to XNNPACK...")
             }
         }
-        val cpuOpts = OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(threads)
+
+        // 2. XNNPACK ARM64 NEON/dotprod accelerated execution provider (default recommended for mobile)
+        if (accelMode == RawNindAccelMode.XNNPACK_FAST || accelMode == RawNindAccelMode.NNAPI_EXP) {
+            onStatus("Loading XNNPACK (${threads}T)...")
+            try {
+                val xnnOpts = OrtSession.SessionOptions().apply {
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                    setCPUArenaAllocator(false)
+                    setMemoryPatternOptimization(false)
+                    setIntraOpNumThreads(1)
+                    addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
+                return env.createSession(modelFile.absolutePath, xnnOpts) to "XNNPACK (${threads}T)"
+            } catch (_: Throwable) {
+                onStatus("XNNPACK unavailable, falling back to CPU Safe...")
+            }
         }
-        return env.createSession(modelFile.absolutePath, cpuOpts) to "CPU (${threads}T)"
+
+        // 3. Guaranteed low-RAM CPU Safe fallback (BASIC_OPT, no memory arena)
+        onStatus("Loading CPU Safe (${threads}T)...")
+        try {
+            val cpuOpts = OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                setCPUArenaAllocator(false)
+                setMemoryPatternOptimization(false)
+                setIntraOpNumThreads(threads)
+            }
+            return env.createSession(modelFile.absolutePath, cpuOpts) to "CPU Safe (${threads}T)"
+        } catch (t: Throwable) {
+            val sizeMb = modelFile.length() / (1024f * 1024f)
+            throw IllegalStateException(
+                "[Session] Could not load model_bayer.onnx (%.1f MB): %s".format(sizeMb, t.message ?: t::class.java.simpleName),
+                t,
+            )
+        }
     }
 
     private fun bayerToRggbShift(pattern: BayerPattern): Pair<Int, Int> = when (pattern) {
@@ -425,7 +506,6 @@ object RawNindDenoiser {
         height: Int,
     ) {
         if (width < 2 || height < 2) return
-        // Only check the 1-pixel outer border rows and columns
         for (x in 0 until width) {
             copyIfUntouched(outShorts, width, x, 0, x.coerceIn(1, width - 2), 1)
             copyIfUntouched(outShorts, width, x, height - 1, x.coerceIn(1, width - 2), height - 2)

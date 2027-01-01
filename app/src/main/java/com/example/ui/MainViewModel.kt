@@ -22,6 +22,10 @@ import com.example.pipeline.CubeLut3D
 import com.example.pipeline.CubeLutParser
 import com.example.pipeline.DcpProfile
 import com.example.pipeline.DcpProfileParser
+import com.example.pipeline.DepthAnythingEstimator
+import com.example.pipeline.DepthAnythingModelStore
+import com.example.pipeline.DepthMapData
+import com.example.pipeline.DepthModelStatus
 import com.example.pipeline.DeviceProfile
 import com.example.pipeline.DeviceProfileStore
 import com.example.pipeline.DngImage
@@ -38,6 +42,7 @@ import com.example.pipeline.PhotoExportSummary
 import com.example.pipeline.PhotoExporter
 import com.example.pipeline.ProfileLibraryStore
 import com.example.pipeline.ModelDownloadProgress
+import com.example.pipeline.RawNindAccelMode
 import com.example.pipeline.RawNindDenoiser
 import com.example.pipeline.RawNindModelStatus
 import com.example.pipeline.RawNindModelStore
@@ -91,7 +96,6 @@ data class MainUiState(
     val targetGamut: TargetGamut = TargetGamut.ARRI_WIDE_GAMUT_3,
     val logCurve: LogCurve = LogCurve.ARRI_LOG_C3,
     val highlightRecoveryEnabled: Boolean = true,
-    val highlightRecoveryStrength: Float = 0.85f,
     // Advanced Noise Reduction Engine
     val denoiseEnabled: Boolean = true,
     val lumaDenoiseEnabled: Boolean = true,
@@ -149,14 +153,30 @@ data class MainUiState(
     val rawNindModelStatus: RawNindModelStatus = RawNindModelStatus.Missing,
     val rawNindDownloading: Boolean = false,
     val rawNindDownloadProgress: ModelDownloadProgress? = null,
-    val rawNindUseNnapi: Boolean = true,
+    val rawNindAccelMode: RawNindAccelMode = RawNindAccelMode.XNNPACK_FAST,
     val rawNindIsRunning: Boolean = false,
     val rawNindProgressFraction: Float = 0f,
     val rawNindProgressText: String = "",
     val rawNindProviderUsed: String = "",
     val rawNindLastElapsedSec: Float = 0f,
+    val rawNindError: String? = null,
     val denoisedDngImage: DngImage? = null,
     val useAiDenoisedResult: Boolean = false,
+    // Depth Anything V3 Mono Large Optical Linear-RAW Bokeh (.dng photos)
+    val depthModelStatus: DepthModelStatus = DepthModelStatus.Missing,
+    val depthDownloading: Boolean = false,
+    val depthDownloadProgress: ModelDownloadProgress? = null,
+    val depthAccelMode: RawNindAccelMode = RawNindAccelMode.XNNPACK_FAST,
+    val depthIsRunning: Boolean = false,
+    val depthProgressText: String = "",
+    val depthError: String? = null,
+    val depthMapData: DepthMapData? = null,
+    val bokehEnabled: Boolean = false,
+    val bokehAperture: Float = 0.68f, // ~f/1.9 default
+    val bokehFocusDepth: Float = 0.72f,
+    val bokehHighlightBoost: Float = 0.65f,
+    val bokehShowDepth: Boolean = false,
+    val bokehFocusTapUv: Pair<Float, Float>? = null,
     // Export & capabilities
     /** Null = Auto bitrate recommended for clip resolution & FPS; otherwise manual Mbps (15..250). */
     val exportBitrateMbps: Int? = null,
@@ -227,10 +247,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activePreviewJob: Job? = null
     private var activeModelDownloadJob: Job? = null
     private var activeRawNindJob: Job? = null
+    private var activeDepthDownloadJob: Job? = null
+    private var activeDepthJob: Job? = null
 
     init {
         probeSystemCapabilities()
-        _uiState.update { it.copy(rawNindModelStatus = RawNindModelStore.getStatus(application)) }
+        DepthAnythingModelStore.cleanupLegacyTierModels(application)
+        _uiState.update {
+            it.copy(
+                rawNindModelStatus = RawNindModelStore.getStatus(application),
+                depthModelStatus = DepthAnythingModelStore.getStatus(application),
+            )
+        }
         val savedProfile = DeviceProfileStore.loadLastProfile(application)
         if (savedProfile != null) {
             _uiState.update { it.copy(deviceProfile = savedProfile) }
@@ -520,6 +548,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 useAiDenoisedResult = false,
                 rawNindProgressFraction = 0f,
                 rawNindProgressText = "",
+                rawNindError = null,
+                depthIsRunning = false,
+                depthProgressText = "",
+                depthError = null,
+                depthMapData = null,
+                bokehEnabled = false,
+                bokehShowDepth = false,
+                bokehFocusTapUv = null,
             )
         }
 
@@ -586,7 +622,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             targetGamut = snapshot.targetGamut,
             logCurve = snapshot.logCurve,
             highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
-            highlightRecoveryStrength = snapshot.highlightRecoveryStrength,
             denoiseEnabled = snapshot.denoiseEnabled,
             lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
             lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
@@ -608,6 +643,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             photoHighlights = if (clip.isDng) snapshot.photoHighlights else 0f,
             photoShadows = if (clip.isDng) snapshot.photoShadows else 0f,
             photoSaturation = if (clip.isDng) snapshot.photoSaturation else 0f,
+            bokehEnabled = clip.isDng && snapshot.bokehEnabled && snapshot.depthMapData != null,
+            depthMap = if (clip.isDng) snapshot.depthMapData else null,
+            bokehFocusDepth = snapshot.bokehFocusDepth,
+            bokehAperture = snapshot.bokehAperture,
+            bokehHighlightBoost = snapshot.bokehHighlightBoost,
+            bokehShowDepth = clip.isDng && snapshot.bokehShowDepth,
         )
         val safeIdx = snapshot.previewFrameIndex.coerceIn(0, (info.frameCount - 1).coerceAtLeast(0))
 
@@ -672,10 +713,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setHighlightRecoveryEnabled(enabled: Boolean) {
         _uiState.update { it.copy(highlightRecoveryEnabled = enabled) }
         refreshPreview()
-    }
-
-    fun setHighlightRecoveryStrength(strength: Float) {
-        _uiState.update { it.copy(highlightRecoveryStrength = strength.coerceIn(0f, 1f)) }
     }
 
     // -----------------------------------------------------------------------
@@ -1094,7 +1131,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             targetGamut = snapshot.targetGamut,
             logCurve = snapshot.logCurve,
             highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
-            highlightRecoveryStrength = snapshot.highlightRecoveryStrength,
             denoiseEnabled = snapshot.denoiseEnabled,
             lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
             lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
@@ -1178,7 +1214,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             targetGamut = snapshot.targetGamut,
             logCurve = snapshot.logCurve,
             highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
-            highlightRecoveryStrength = snapshot.highlightRecoveryStrength,
             denoiseEnabled = snapshot.denoiseEnabled,
             lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
             lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
@@ -1196,6 +1231,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             photoHighlights = snapshot.photoHighlights,
             photoShadows = snapshot.photoShadows,
             photoSaturation = snapshot.photoSaturation,
+            bokehEnabled = snapshot.bokehEnabled && snapshot.depthMapData != null,
+            depthMap = snapshot.depthMapData,
+            bokehFocusDepth = snapshot.bokehFocusDepth,
+            bokehAperture = snapshot.bokehAperture,
+            bokehHighlightBoost = snapshot.bokehHighlightBoost,
+            bokehShowDepth = false,
         )
         val format = snapshot.photoExportFormat
         val quality = snapshot.jpegQuality
@@ -1260,8 +1301,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
     // Darktable RawNIND AI RAW Denoiser (ONNX Runtime)
     // -----------------------------------------------------------------------
-    fun setRawNindUseNnapi(enabled: Boolean) {
-        _uiState.update { it.copy(rawNindUseNnapi = enabled) }
+    fun setRawNindAccelMode(mode: RawNindAccelMode) {
+        _uiState.update { it.copy(rawNindAccelMode = mode, rawNindError = null) }
+    }
+
+    fun dismissRawNindError() {
+        _uiState.update { it.copy(rawNindError = null) }
     }
 
     fun downloadRawNindModel() {
@@ -1271,6 +1316,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 rawNindDownloading = true,
                 rawNindDownloadProgress = ModelDownloadProgress(0L, 31_056_425L, "Connecting..."),
+                rawNindError = null,
                 errorMessage = null,
             )
         }
@@ -1284,6 +1330,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         rawNindModelStatus = installed,
                         rawNindDownloading = false,
                         rawNindDownloadProgress = null,
+                        rawNindError = null,
                         errorMessage = null,
                     )
                 }
@@ -1295,11 +1342,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (t: Throwable) {
+                val msg = t.message ?: "Failed to download RawNIND model"
                 _uiState.update {
                     it.copy(
                         rawNindDownloading = false,
                         rawNindDownloadProgress = null,
-                        errorMessage = t.message ?: "Failed to download RawNIND model",
+                        rawNindError = msg,
+                        errorMessage = msg,
                     )
                 }
             }
@@ -1318,6 +1367,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 rawNindDownloading = true,
                 rawNindDownloadProgress = ModelDownloadProgress(0L, 1L, "Importing $name..."),
+                rawNindError = null,
                 errorMessage = null,
             )
         }
@@ -1334,15 +1384,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         rawNindModelStatus = installed,
                         rawNindDownloading = false,
                         rawNindDownloadProgress = null,
+                        rawNindError = null,
                         errorMessage = null,
                     )
                 }
             } catch (t: Throwable) {
+                val msg = t.message ?: "Failed to import ONNX model"
                 _uiState.update {
                     it.copy(
                         rawNindDownloading = false,
                         rawNindDownloadProgress = null,
-                        errorMessage = t.message ?: "Failed to import ONNX model",
+                        rawNindError = msg,
+                        errorMessage = msg,
                     )
                 }
             }
@@ -1357,6 +1410,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 rawNindModelStatus = RawNindModelStatus.Missing,
+                rawNindError = null,
                 denoisedDngImage = null,
                 useAiDenoisedResult = false,
             )
@@ -1376,18 +1430,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rawNindIsRunning = true,
                 rawNindProgressFraction = 0f,
                 rawNindProgressText = "Preparing Bayer RAW tiles...",
+                rawNindError = null,
                 errorMessage = null,
             )
         }
 
-        val useNnapi = snapshot.rawNindUseNnapi
+        val accelMode = snapshot.rawNindAccelMode
         activeRawNindJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.Default) {
                     RawNindDenoiser.denoiseDng(
                         dng = dng,
                         modelFile = status.file,
-                        useNnapi = useNnapi,
+                        accelMode = accelMode,
+                        onStatus = { statusText ->
+                            _uiState.update { it.copy(rawNindProgressText = statusText) }
+                        },
                     ) { progress ->
                         _uiState.update {
                             it.copy(
@@ -1404,6 +1462,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         rawNindProgressText = "",
                         rawNindProviderUsed = result.providerLabel,
                         rawNindLastElapsedSec = result.elapsedSec,
+                        rawNindError = null,
                         denoisedDngImage = result.denoisedDng,
                         useAiDenoisedResult = true,
                         errorMessage = null,
@@ -1416,16 +1475,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         rawNindIsRunning = false,
                         rawNindProgressFraction = 0f,
                         rawNindProgressText = "",
-                        errorMessage = "AI RAW denoise cancelled.",
+                        rawNindError = "AI RAW denoise cancelled.",
                     )
                 }
             } catch (t: Throwable) {
+                val msg = t.message ?: "RawNIND denoising failed (${t::class.java.simpleName})"
                 _uiState.update {
                     it.copy(
                         rawNindIsRunning = false,
                         rawNindProgressFraction = 0f,
                         rawNindProgressText = "",
-                        errorMessage = t.message ?: "RawNIND denoising failed",
+                        rawNindError = msg,
+                        errorMessage = msg,
                     )
                 }
             }
@@ -1440,6 +1501,290 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleUseAiDenoisedResult(enabled: Boolean) {
         if (_uiState.value.denoisedDngImage == null && enabled) return
         _uiState.update { it.copy(useAiDenoisedResult = enabled) }
+        refreshPreview()
+    }
+
+    // -----------------------------------------------------------------------
+    // Depth Anything V3 Mono Large Optical Linear-RAW Bokeh (ONNX Runtime)
+    // -----------------------------------------------------------------------
+    fun setDepthAccelMode(mode: RawNindAccelMode) {
+        _uiState.update { it.copy(depthAccelMode = mode, depthError = null) }
+    }
+
+    fun dismissDepthError() {
+        _uiState.update { it.copy(depthError = null) }
+    }
+
+    fun downloadDepthModel() {
+        if (_uiState.value.depthDownloading) return
+        val context = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                depthDownloading = true,
+                depthDownloadProgress = ModelDownloadProgress(
+                    0L,
+                    DepthAnythingModelStore.MODEL_EXPECTED_BYTES,
+                    "Connecting...",
+                ),
+                depthError = null,
+                errorMessage = null,
+            )
+        }
+        activeDepthDownloadJob = viewModelScope.launch {
+            try {
+                val installed = DepthAnythingModelStore.downloadOfficialModel(context) { progress ->
+                    _uiState.update { it.copy(depthDownloadProgress = progress) }
+                }
+                _uiState.update {
+                    it.copy(
+                        depthModelStatus = installed,
+                        depthDownloading = false,
+                        depthDownloadProgress = null,
+                        depthError = null,
+                        errorMessage = null,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        depthDownloading = false,
+                        depthDownloadProgress = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Failed to download DA3 Mono Large model"
+                _uiState.update {
+                    it.copy(
+                        depthDownloading = false,
+                        depthDownloadProgress = null,
+                        depthError = msg,
+                        errorMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelDepthDownload() {
+        activeDepthDownloadJob?.cancel()
+        activeDepthDownloadJob = null
+    }
+
+    fun importDepthModelFromUri(uri: Uri) {
+        val context = getApplication<Application>()
+        val name = queryDisplayName(context, uri) ?: DepthAnythingModelStore.MODEL_FILE_NAME
+        _uiState.update {
+            it.copy(
+                depthDownloading = true,
+                depthDownloadProgress = ModelDownloadProgress(0L, 1L, "Importing $name..."),
+                depthError = null,
+                errorMessage = null,
+            )
+        }
+        activeDepthDownloadJob = viewModelScope.launch {
+            try {
+                val installed = DepthAnythingModelStore.importFromUri(
+                    context = context,
+                    resolver = context.contentResolver,
+                    uri = uri,
+                    displayName = name,
+                )
+                _uiState.update {
+                    it.copy(
+                        depthModelStatus = installed,
+                        depthDownloading = false,
+                        depthDownloadProgress = null,
+                        depthError = null,
+                        errorMessage = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Failed to import depth ONNX model"
+                _uiState.update {
+                    it.copy(
+                        depthDownloading = false,
+                        depthDownloadProgress = null,
+                        depthError = msg,
+                        errorMessage = msg,
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteDepthModel() {
+        if (_uiState.value.depthIsRunning) return
+        activeDepthDownloadJob?.cancel()
+        DepthAnythingModelStore.deleteModel(getApplication())
+        val wasActive = _uiState.value.bokehEnabled
+        _uiState.update {
+            it.copy(
+                depthModelStatus = DepthModelStatus.Missing,
+                depthError = null,
+                depthMapData = null,
+                bokehEnabled = false,
+                bokehShowDepth = false,
+                bokehFocusTapUv = null,
+            )
+        }
+        if (wasActive) refreshPreview()
+    }
+
+    fun estimateDepthForBokeh() {
+        val snapshot = _uiState.value
+        val activeDng = if (snapshot.useAiDenoisedResult && snapshot.denoisedDngImage != null) {
+            snapshot.denoisedDngImage
+        } else {
+            snapshot.selectedClip?.dngImage
+        } ?: return
+        val status = snapshot.depthModelStatus as? DepthModelStatus.Installed ?: return
+        if (snapshot.depthIsRunning || snapshot.isExporting) return
+
+        activeDepthJob?.cancel()
+        _uiState.update {
+            it.copy(
+                depthIsRunning = true,
+                depthProgressText = "Rendering 728px HD sRGB guide...",
+                depthError = null,
+                errorMessage = null,
+            )
+        }
+
+        val guideSettings = RenderSettings(
+            targetGamut = snapshot.targetGamut,
+            logCurve = snapshot.logCurve,
+            highlightRecoveryEnabled = snapshot.highlightRecoveryEnabled,
+            denoiseEnabled = snapshot.denoiseEnabled,
+            lumaDenoiseEnabled = snapshot.lumaDenoiseEnabled,
+            lumaDenoiseStrength = snapshot.lumaDenoiseStrength,
+            chromaDenoiseEnabled = snapshot.chromaDenoiseEnabled,
+            chromaDenoiseStrength = snapshot.chromaDenoiseStrength,
+            temporalDenoiseEnabled = false,
+            exposureOffsetEv = snapshot.photoExposureEv,
+            dcpProfile = snapshot.dcpProfile,
+            cubeLut = null,
+            wbTempOffset = snapshot.wbTempOffset,
+            wbTintOffset = snapshot.wbTintOffset,
+            photoAdjustEnabled = true,
+            photoContrast = snapshot.photoContrast,
+            photoHighlights = snapshot.photoHighlights,
+            photoShadows = snapshot.photoShadows,
+            photoSaturation = snapshot.photoSaturation,
+            bokehEnabled = false,
+        )
+        val accelMode = snapshot.depthAccelMode
+        val context = getApplication<Application>()
+
+        activeDepthJob = viewModelScope.launch {
+            var guideBitmap: Bitmap? = null
+            try {
+                // Step 1: Render upright tone-mapped 728px HD sRGB guide on dedicated GL preview thread
+                val bmp = withContext(glPreviewDispatcher) {
+                    PhotoExporter.renderPreviewBitmap(
+                        context = context,
+                        dng = activeDng,
+                        baseSettings = guideSettings,
+                        useDisplaySrgb = true,
+                        maxLongEdge = DepthAnythingEstimator.PREFERRED_HD_LONG_EDGE,
+                    )
+                }
+                guideBitmap = bmp
+
+                // Step 2: Run DA3 Mono Large + two-stage joint bilateral edge refinement
+                val depthData = withContext(Dispatchers.Default) {
+                    DepthAnythingEstimator.estimateDepth(
+                        orientedSrgbPreview = bmp,
+                        exifOrientation = activeDng.metadata.orientation,
+                        modelFile = status.file,
+                        accelMode = accelMode,
+                        onStatus = { statusText ->
+                            _uiState.update { it.copy(depthProgressText = statusText) }
+                        },
+                    )
+                }
+
+                _uiState.update {
+                    it.copy(
+                        depthIsRunning = false,
+                        depthProgressText = "",
+                        depthError = null,
+                        depthMapData = depthData,
+                        bokehEnabled = true,
+                        bokehFocusDepth = depthData.suggestedFocusDepth,
+                        bokehShowDepth = false,
+                        bokehFocusTapUv = null,
+                        errorMessage = null,
+                    )
+                }
+                refreshPreview()
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        depthIsRunning = false,
+                        depthProgressText = "",
+                        depthError = "Depth analysis cancelled.",
+                    )
+                }
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Depth estimation failed (${t::class.java.simpleName})"
+                _uiState.update {
+                    it.copy(
+                        depthIsRunning = false,
+                        depthProgressText = "",
+                        depthError = msg,
+                        errorMessage = msg,
+                    )
+                }
+            } finally {
+                guideBitmap?.recycle()
+            }
+        }
+    }
+
+    fun cancelDepthEstimation() {
+        activeDepthJob?.cancel()
+        activeDepthJob = null
+    }
+
+    fun setBokehEnabled(enabled: Boolean) {
+        if (enabled && _uiState.value.depthMapData == null) return
+        _uiState.update {
+            it.copy(
+                bokehEnabled = enabled,
+                bokehShowDepth = if (enabled) it.bokehShowDepth else false,
+            )
+        }
+        refreshPreview()
+    }
+
+    fun setBokehAperture(value: Float) {
+        _uiState.update { it.copy(bokehAperture = value.coerceIn(0f, 1f)) }
+    }
+
+    fun setBokehFocusDepth(value: Float) {
+        _uiState.update { it.copy(bokehFocusDepth = value.coerceIn(0f, 1f), bokehFocusTapUv = null) }
+    }
+
+    fun setBokehHighlightBoost(value: Float) {
+        _uiState.update { it.copy(bokehHighlightBoost = value.coerceIn(0f, 1f)) }
+    }
+
+    fun setBokehShowDepth(show: Boolean) {
+        _uiState.update { it.copy(bokehShowDepth = show) }
+        refreshPreview()
+    }
+
+    fun onPreviewTapToFocus(normX: Float, normY: Float) {
+        val state = _uiState.value
+        val depth = state.depthMapData ?: return
+        if (!state.isDngActive || !state.bokehEnabled) return
+        val sampledFocus = depth.sampleAtOrientedUv(normX, normY)
+        _uiState.update {
+            it.copy(
+                bokehFocusDepth = sampledFocus,
+                bokehFocusTapUv = normX.coerceIn(0f, 1f) to normY.coerceIn(0f, 1f),
+            )
+        }
         refreshPreview()
     }
 
@@ -1460,6 +1805,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activePreviewJob?.cancel()
         activeModelDownloadJob?.cancel()
         activeRawNindJob?.cancel()
+        activeDepthDownloadJob?.cancel()
+        activeDepthJob?.cancel()
         McrawNativeReader.clearStagedCache(getApplication<Application>().cacheDir)
         glPreviewDispatcher.close()
         glPreviewExecutor.shutdown()

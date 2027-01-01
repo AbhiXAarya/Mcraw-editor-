@@ -76,8 +76,9 @@ object PhotoExporter {
         dng: DngImage,
         baseSettings: RenderSettings,
         useDisplaySrgb: Boolean,
+        maxLongEdge: Int = MAX_PREVIEW_LONG_EDGE,
     ): Bitmap {
-        val (outW, outH) = computeScaledSize(dng.width, dng.height, MAX_PREVIEW_LONG_EDGE)
+        val (outW, outH) = computeScaledSize(dng.width, dng.height, maxLongEdge)
         OffscreenEglPbuffer(outW, outH).use { egl ->
             egl.makeCurrent()
             val maxTex = RawGlPipeline.queryMaxTextureSize()
@@ -156,6 +157,7 @@ object PhotoExporter {
                             photoOutputMode = PhotoOutputMode.SDR_SRGB,
                             workingToOutputGamutColMajor = ColorScience.buildGamutToSrgbColMajor(baseSettings.targetGamut),
                             previewViewTransform = false,
+                            bokehShowDepth = false,
                         )
                         pipeline.renderFrame(
                             rawBayerBuffer = safeDng.rawBayer16 ?: DUMMY_BAYER_BUF,
@@ -193,6 +195,7 @@ object PhotoExporter {
                                 photoOutputMode = PhotoOutputMode.SDR_SRGB,
                                 workingToOutputGamutColMajor = ColorScience.buildGamutToSrgbColMajor(baseSettings.targetGamut),
                                 previewViewTransform = false,
+                                bokehShowDepth = false,
                             )
                             pipeline.renderFrame(
                                 rawBayerBuffer = safeDng.rawBayer16 ?: DUMMY_BAYER_BUF,
@@ -214,6 +217,7 @@ object PhotoExporter {
                                 workingToOutputGamutColMajor = ColorScience.buildGamutToSrgbColMajor(baseSettings.targetGamut),
                                 linearMaxValue = HDR_GAINMAP_MAX_RATIO,
                                 previewViewTransform = false,
+                                bokehShowDepth = false,
                             )
                             pipeline.renderFrame(
                                 rawBayerBuffer = safeDng.rawBayer16 ?: DUMMY_BAYER_BUF,
@@ -258,6 +262,7 @@ object PhotoExporter {
                                 photoOutputMode = PhotoOutputMode.HDR10_PQ,
                                 workingToOutputGamutColMajor = ColorScience.buildGamutToRec2020ColMajor(baseSettings.targetGamut),
                                 previewViewTransform = false,
+                                bokehShowDepth = false,
                             )
                             pipeline.renderFrame(
                                 rawBayerBuffer = safeDng.rawBayer16 ?: DUMMY_BAYER_BUF,
@@ -293,6 +298,7 @@ object PhotoExporter {
                             photoOutputMode = PhotoOutputMode.LINEAR_HIGH_BYTE,
                             linearMaxValue = 1.0f,
                             previewViewTransform = false,
+                            bokehShowDepth = false,
                         )
                         pipeline.renderFrame(
                             rawBayerBuffer = safeDng.rawBayer16 ?: DUMMY_BAYER_BUF,

@@ -74,6 +74,7 @@ import com.example.encoder.ExportSummary
 import com.example.pipeline.FolderAssetItem
 import com.example.pipeline.LogCurve
 import com.example.pipeline.PhotoExportFormat
+import com.example.pipeline.RawNindAccelMode
 import com.example.pipeline.TargetGamut
 import java.util.Locale
 
@@ -181,6 +182,14 @@ fun MainScreen(
         }
     }
 
+    val pickDepthModelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importDepthModelFromUri(uri)
+        }
+    }
+
     BackHandler(enabled = state.currentScreen == AppScreen.EDITOR && !state.isSettingsOpen) {
         viewModel.backToLibrary()
     }
@@ -273,7 +282,6 @@ fun MainScreen(
                         onSelectGamut = viewModel::selectGamut,
                         onSelectCurve = viewModel::selectLogCurve,
                         onHighlightToggle = viewModel::setHighlightRecoveryEnabled,
-                        onHighlightStrength = viewModel::setHighlightRecoveryStrength,
                         onSelectDcpFromFolder = viewModel::selectDcpFromLibrary,
                         onClearDcp = viewModel::clearDcp,
                         onPickCubeLut = { pickCubeLutLauncher.launch(arrayOf("*/*")) },
@@ -294,10 +302,25 @@ fun MainScreen(
                         onCancelRawNindDownload = viewModel::cancelRawNindDownload,
                         onImportRawNindModel = { pickRawNindModelLauncher.launch(arrayOf("*/*")) },
                         onDeleteRawNindModel = viewModel::deleteRawNindModel,
-                        onSetRawNindUseNnapi = viewModel::setRawNindUseNnapi,
+                        onSelectRawNindAccelMode = viewModel::setRawNindAccelMode,
+                        onDismissRawNindError = viewModel::dismissRawNindError,
                         onRunRawNind = viewModel::runRawNindDenoise,
                         onCancelRawNind = viewModel::cancelRawNindDenoise,
                         onToggleUseAiDenoised = viewModel::toggleUseAiDenoisedResult,
+                        onDownloadDepthModel = viewModel::downloadDepthModel,
+                        onCancelDepthDownload = viewModel::cancelDepthDownload,
+                        onImportDepthModel = { pickDepthModelLauncher.launch(arrayOf("*/*")) },
+                        onDeleteDepthModel = viewModel::deleteDepthModel,
+                        onSelectDepthAccelMode = viewModel::setDepthAccelMode,
+                        onDismissDepthError = viewModel::dismissDepthError,
+                        onEstimateDepth = viewModel::estimateDepthForBokeh,
+                        onCancelDepthEstimate = viewModel::cancelDepthEstimation,
+                        onToggleBokeh = viewModel::setBokehEnabled,
+                        onBokehApertureChange = viewModel::setBokehAperture,
+                        onBokehFocusDepthChange = viewModel::setBokehFocusDepth,
+                        onBokehHighlightBoostChange = viewModel::setBokehHighlightBoost,
+                        onToggleBokehShowDepth = viewModel::setBokehShowDepth,
+                        onTapToFocus = viewModel::onPreviewTapToFocus,
                     )
                 }
             }
@@ -354,7 +377,6 @@ private fun EditorScreen(
     onSelectGamut: (TargetGamut) -> Unit,
     onSelectCurve: (LogCurve) -> Unit,
     onHighlightToggle: (Boolean) -> Unit,
-    onHighlightStrength: (Float) -> Unit,
     onSelectDcpFromFolder: (FolderAssetItem) -> Unit,
     onClearDcp: () -> Unit,
     onPickCubeLut: () -> Unit,
@@ -375,10 +397,25 @@ private fun EditorScreen(
     onCancelRawNindDownload: () -> Unit,
     onImportRawNindModel: () -> Unit,
     onDeleteRawNindModel: () -> Unit,
-    onSetRawNindUseNnapi: (Boolean) -> Unit,
+    onSelectRawNindAccelMode: (RawNindAccelMode) -> Unit,
+    onDismissRawNindError: () -> Unit,
     onRunRawNind: () -> Unit,
     onCancelRawNind: () -> Unit,
     onToggleUseAiDenoised: (Boolean) -> Unit,
+    onDownloadDepthModel: () -> Unit,
+    onCancelDepthDownload: () -> Unit,
+    onImportDepthModel: () -> Unit,
+    onDeleteDepthModel: () -> Unit,
+    onSelectDepthAccelMode: (RawNindAccelMode) -> Unit,
+    onDismissDepthError: () -> Unit,
+    onEstimateDepth: () -> Unit,
+    onCancelDepthEstimate: () -> Unit,
+    onToggleBokeh: (Boolean) -> Unit,
+    onBokehApertureChange: (Float) -> Unit,
+    onBokehFocusDepthChange: (Float) -> Unit,
+    onBokehHighlightBoostChange: (Float) -> Unit,
+    onToggleBokehShowDepth: (Boolean) -> Unit,
+    onTapToFocus: (Float, Float) -> Unit,
 ) {
     val clip = state.selectedClip
     Box(
@@ -504,6 +541,7 @@ private fun EditorScreen(
                 onScrubFinished = onScrubFinished,
                 onToggleViewMode = onToggleViewMode,
                 onRefreshPreview = onRefreshPreview,
+                onTapToFocus = onTapToFocus,
             )
 
             // 2. RAW Photo Develop (DNG) OR Gyroflow Stabilization (.mcraw)
@@ -539,7 +577,7 @@ private fun EditorScreen(
                 )
             }
 
-            // 2b. Darktable RawNIND AI RAW Denoise (for .dng Bayer photos)
+            // 2b. Darktable RawNIND AI RAW Denoise & Depth Anything V2 Optical Bokeh (for .dng photos)
             if (state.isDngActive) {
                 RawNindDenoiseCard(
                     state = state,
@@ -547,10 +585,28 @@ private fun EditorScreen(
                     onCancelDownload = onCancelRawNindDownload,
                     onImportModel = onImportRawNindModel,
                     onDeleteModel = onDeleteRawNindModel,
-                    onSetUseNnapi = onSetRawNindUseNnapi,
+                    onSelectAccelMode = onSelectRawNindAccelMode,
+                    onDismissError = onDismissRawNindError,
                     onRunDenoise = onRunRawNind,
                     onCancelDenoise = onCancelRawNind,
                     onToggleUseResult = onToggleUseAiDenoised,
+                )
+                BokehCard(
+                    state = state,
+                    onDownloadModel = onDownloadDepthModel,
+                    onCancelDownload = onCancelDepthDownload,
+                    onImportModel = onImportDepthModel,
+                    onDeleteModel = onDeleteDepthModel,
+                    onSelectAccelMode = onSelectDepthAccelMode,
+                    onDismissError = onDismissDepthError,
+                    onEstimateDepth = onEstimateDepth,
+                    onCancelEstimate = onCancelDepthEstimate,
+                    onToggleBokeh = onToggleBokeh,
+                    onApertureChange = onBokehApertureChange,
+                    onFocusDepthChange = onBokehFocusDepthChange,
+                    onHighlightBoostChange = onBokehHighlightBoostChange,
+                    onToggleShowDepth = onToggleBokehShowDepth,
+                    onCommit = onRefreshPreview,
                 )
             }
 
@@ -594,17 +650,12 @@ private fun EditorScreen(
                 title = stringResource(R.string.section_processing),
                 icon = Icons.Outlined.AutoAwesome,
             ) {
-                ToggleSliderControl(
+                ToggleControl(
                     title = stringResource(R.string.label_highlight_recovery),
                     subtitle = stringResource(R.string.desc_highlight_recovery),
                     checked = state.highlightRecoveryEnabled,
                     onCheckedChange = onHighlightToggle,
-                    sliderValue = state.highlightRecoveryStrength,
-                    onSliderChange = onHighlightStrength,
-                    onValueChangeFinished = onRefreshPreview,
-                    sliderLabel = "RECOVERY STRENGTH",
                     switchTestTag = "highlight_recovery_switch",
-                    sliderTestTag = "highlight_recovery_slider",
                 )
             }
 

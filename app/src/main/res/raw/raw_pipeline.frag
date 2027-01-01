@@ -19,9 +19,8 @@ uniform float uWhiteLevel;
 uniform vec3 uAsShotNeutral;    // DNG AsShotNeutral (inverse WB multipliers)
 uniform float uExposureScale;   // Linear exposure multiplier (e.g. pow(2, baselineExposureEv))
 
-// RAW highlight reconstruction controls
+// RAW highlight reconstruction control (on/off; full 1-ch & 2-ch recovery when enabled)
 uniform int uHighlightRecoveryEnabled;
-uniform float uHighlightRecoveryStrength; // 0.0 .. 1.0
 
 // Color pipeline matrices (column-major for GLSL)
 // uCamToTargetGamut = (XYZ_D65 -> TargetGamut) * (CamRGB -> XYZ_D65)
@@ -152,21 +151,19 @@ vec3 reconstructHighlights(vec3 rgb, ivec2 p) {
         return rgb;
     }
 
-    // Gather reliable unclipped local RGB ratios from 5x5 Bayer neighborhood
+    // Gather reliable unclipped local RGB ratios from 7x7 Bayer neighborhood
     vec3 neighSum = vec3(0.0);
     vec3 neighWeight = vec3(0.0);
-    vec3 rawMaxSeen = rgb;
 
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
             ivec2 q = p + ivec2(dx, dy);
             float rawN = fetchRawNorm(q);
             int ch = getBayerChannel(q);
             float wbVal = rawN * wbRatio[ch];
-            rawMaxSeen[ch] = max(rawMaxSeen[ch], wbVal);
 
             // Use only solidly exposed, strictly unclipped samples for chromaticity
-            if (rawN < 0.88 && rawN > 0.05) {
+            if (rawN < 0.92 && rawN > 0.05) {
                 float w = 1.0 / (1.0 + float(dx * dx + dy * dy));
                 neighSum[ch] += wbVal * w;
                 neighWeight[ch] += w;
@@ -174,10 +171,15 @@ vec3 reconstructHighlights(vec3 rgb, ivec2 p) {
         }
     }
 
+    bool haveR = neighWeight.r > 1e-4;
+    bool haveG = neighWeight.g > 1e-4;
+    bool haveB = neighWeight.b > 1e-4;
+    int haveCount = (haveR ? 1 : 0) + (haveG ? 1 : 0) + (haveB ? 1 : 0);
+
     vec3 localAvg = vec3(
-        (neighWeight.r > 1e-4) ? (neighSum.r / neighWeight.r) : rgb.r,
-        (neighWeight.g > 1e-4) ? (neighSum.g / neighWeight.g) : rgb.g,
-        (neighWeight.b > 1e-4) ? (neighSum.b / neighWeight.b) : rgb.b
+        haveR ? (neighSum.r / neighWeight.r) : rgb.r,
+        haveG ? (neighSum.g / neighWeight.g) : rgb.g,
+        haveB ? (neighSum.b / neighWeight.b) : rgb.b
     );
 
     float avgLum = max(localAvg.r + localAvg.g + localAvg.b, 1e-4);
@@ -196,7 +198,7 @@ vec3 reconstructHighlights(vec3 rgb, ivec2 p) {
     int numClipped = (rClip ? 1 : 0) + (gClip ? 1 : 0) + (bClip ? 1 : 0);
 
     if (numClipped == 1) {
-        // 1-channel recovery: anchor directly on the geometric mean of the two unclipped channels
+        // 1-channel recovery: anchor directly on the two unclipped channels
         float anchorWeight = validMask.r + validMask.g + validMask.b;
         float anchorSum =
             rgb.r * validMask.r +
@@ -210,39 +212,51 @@ vec3 reconstructHighlights(vec3 rgb, ivec2 p) {
             ? (anchorSum / ratioSum)
             : peakVal;
         vec3 candidate = max(rgb, normalizedRatio * reconstructedLum);
-        recovered = mix(rgb, candidate, clipMask * uHighlightRecoveryStrength);
+        recovered = mix(rgb, candidate, clipMask);
     } else if (numClipped == 2) {
-        // 2-channel recovery: reconstruct BOTH clipped channels using the single surviving
-        // unclipped anchor channel + local unclipped ratio (falls back gently to neutral
-        // where the surviving channel itself approaches saturation).
+        // 2-channel recovery: reconstruct BOTH clipped channels from the surviving
+        // unclipped anchor channel + local unclipped chromaticity ratios.
+        // If one or both clipped channels have no unclipped neighbors in the 7x7 window,
+        // blend smoothly toward neutral white instead of biasing to WB ceiling multipliers.
         int anchorCh = !rClip ? 0 : (!gClip ? 1 : 2);
         float anchorVal = rgb[anchorCh];
-        float anchorRatio = max(normalizedRatio[anchorCh], 0.12);
         float anchorHeadroom = clamp(1.0 - clipMask[anchorCh], 0.0, 1.0);
+        float blendMask = max(clipMask.r, max(clipMask.g, clipMask.b));
 
-        // Estimate true scene peak above sensor ceiling via the unclipped anchor channel
-        float extrapolatedPeak = max(peakVal, anchorVal / anchorRatio);
-        // Guard against extreme gain amplification from noisy dark anchor pixels
-        extrapolatedPeak = min(extrapolatedPeak, peakVal * 3.2);
+        if (haveCount == 3) {
+            float anchorRatio = max(normalizedRatio[anchorCh], 0.12);
+            float extrapolatedPeak = max(peakVal, anchorVal / anchorRatio);
+            extrapolatedPeak = min(extrapolatedPeak, peakVal * 3.5);
 
-        vec3 twoChCandidate = vec3(
-            rClip ? max(rgb.r, extrapolatedPeak * normalizedRatio.r) : rgb.r,
-            gClip ? max(rgb.g, extrapolatedPeak * normalizedRatio.g) : rgb.g,
-            bClip ? max(rgb.b, extrapolatedPeak * normalizedRatio.b) : rgb.b
-        );
+            vec3 twoChCandidate = vec3(
+                rClip ? max(rgb.r, extrapolatedPeak * normalizedRatio.r) : rgb.r,
+                gClip ? max(rgb.g, extrapolatedPeak * normalizedRatio.g) : rgb.g,
+                bClip ? max(rgb.b, extrapolatedPeak * normalizedRatio.b) : rgb.b
+            );
 
-        // Smoothly lift luminance coherence while preserving anchor hue across BOTH clipped channels
-        float blendToNeutral = smoothstep(0.65, 1.0, 1.0 - anchorHeadroom) * 0.55;
-        vec3 target = mix(twoChCandidate, vec3(extrapolatedPeak), blendToNeutral);
-
-        float strength = uHighlightRecoveryStrength * max(clipMask.r, max(clipMask.g, clipMask.b));
-        recovered = mix(rgb, target, strength);
+            float blendToNeutral = smoothstep(0.65, 1.0, 1.0 - anchorHeadroom) * 0.55;
+            vec3 target = mix(twoChCandidate, vec3(extrapolatedPeak), blendToNeutral);
+            recovered = mix(rgb, target, blendMask);
+        } else {
+            // Deep inside a clipped region with no reliable hue for a clipped channel:
+            // lift both clipped channels coherently to neutral peak without false magenta/yellow cast.
+            float neutralLevel = max(peakVal, anchorVal);
+            vec3 target = vec3(
+                rClip ? max(rgb.r, neutralLevel) : mix(rgb.r, neutralLevel, smoothstep(0.6, 1.0, 1.0 - anchorHeadroom)),
+                gClip ? max(rgb.g, neutralLevel) : mix(rgb.g, neutralLevel, smoothstep(0.6, 1.0, 1.0 - anchorHeadroom)),
+                bClip ? max(rgb.b, neutralLevel) : mix(rgb.b, neutralLevel, smoothstep(0.6, 1.0, 1.0 - anchorHeadroom))
+            );
+            recovered = mix(rgb, target, blendMask);
+        }
     } else {
-        // All 3 channels clipped: blend gently toward neutral white using available color ratios
+        // All 3 channels clipped: blend toward neutral white while preserving available hue ratio
         float allClip = clipMask.r * clipMask.g * clipMask.b;
-        vec3 ratioLift = max(rgb, normalizedRatio * peakVal * 1.15);
-        vec3 target = mix(ratioLift, neutralTarget * 1.15, clamp(allClip * 0.80, 0.0, 1.0));
-        recovered = mix(rgb, target, uHighlightRecoveryStrength);
+        float blendMask = max(clipMask.r, max(clipMask.g, clipMask.b));
+        vec3 ratioLift = (haveCount == 3)
+            ? max(rgb, normalizedRatio * peakVal * 1.15)
+            : neutralTarget * 1.15;
+        vec3 target = mix(ratioLift, neutralTarget * 1.15, clamp(allClip * 0.85, 0.0, 1.0));
+        recovered = mix(rgb, target, blendMask);
     }
 
     // Clamp safely inside linear float16 headroom
@@ -293,7 +307,7 @@ void main() {
         camRgb = max(lin * wbRatio, vec3(0.0));
     } else {
         camRgb = demosaicMalvarHeCutler(px);
-        if (uHighlightRecoveryEnabled != 0 && uHighlightRecoveryStrength > 0.0) {
+        if (uHighlightRecoveryEnabled != 0) {
             camRgb = reconstructHighlights(camRgb, px);
         }
     }

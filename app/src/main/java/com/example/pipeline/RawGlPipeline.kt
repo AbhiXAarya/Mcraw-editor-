@@ -26,7 +26,6 @@ data class RenderSettings(
     val targetGamut: TargetGamut = TargetGamut.ARRI_WIDE_GAMUT_3,
     val logCurve: LogCurve = LogCurve.ARRI_LOG_C3,
     val highlightRecoveryEnabled: Boolean = true,
-    val highlightRecoveryStrength: Float = 0.85f,
     val denoiseEnabled: Boolean = true,
     val lumaDenoiseEnabled: Boolean = true,
     val lumaDenoiseStrength: Float = 0.40f,
@@ -63,6 +62,13 @@ data class RenderSettings(
     val workingToOutputGamutColMajor: FloatArray? = null,
     /** Linear ceiling for DNG 16-bit readback OR max HDR ratio for Ultra HDR Gainmap. */
     val linearMaxValue: Float = 1.0f,
+    // Linear-RAW Optical Bokeh (powered by Depth Anything V2; disabled by default for video)
+    val bokehEnabled: Boolean = false,
+    val depthMap: DepthMapData? = null,
+    val bokehFocusDepth: Float = 0.72f,
+    val bokehAperture: Float = 0.65f,
+    val bokehHighlightBoost: Float = 0.65f,
+    val bokehShowDepth: Boolean = false,
 ) {
     val activeTemporalPrevFrames: Int
         get() = if (!denoiseEnabled || !temporalDenoiseEnabled || temporalDenoiseStrength <= 0.001f) {
@@ -125,7 +131,6 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var uRawAsShotNeutral = -1
     private var uRawExposureScale = -1
     private var uRawHighlightEnabled = -1
-    private var uRawHighlightStrength = -1
     private var uRawCamToTargetGamut = -1
     private var uRawDcpHsvEnabled = -1
     private var uRawDcpHsvTex = -1
@@ -177,10 +182,18 @@ class RawGlPipeline(private val context: Context) : Closeable {
     private var uWarpWorkingToOutputGamut = -1
     private var uWarpPhotoOutputMode = -1
     private var uWarpLinearMaxValue = -1
+    private var uWarpBokehEnabled = -1
+    private var uWarpDepthTex = -1
+    private var uWarpBokehFocusDepth = -1
+    private var uWarpBokehAperture = -1
+    private var uWarpBokehHighlightBoost = -1
+    private var uWarpBokehShowDepth = -1
 
     // Optional 3D texture objects for DCP HSV Look/HueSat table & .cube 3D LUT + dummy fallbacks
     private var dcpHsvTexId = 0
     private var lut3dTexId = 0
+    private var depthTexId = 0
+    private var uploadedDepthRef: DepthMapData? = null
     private var dummy3dTexId = 0
     private var dummy2dTexId = 0
     private var linearRgbTexId = 0
@@ -401,6 +414,26 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glUniform1i(uWarpPhotoOutputMode, settings.photoOutputMode.shaderId)
         GLES32.glUniform1f(uWarpLinearMaxValue, settings.linearMaxValue.coerceAtLeast(0.01f))
 
+        // Bind Depth Anything V2 GL_R16F depth texture onto unit 9
+        val activeDepth = if (settings.bokehEnabled) settings.depthMap else null
+        if (activeDepth != uploadedDepthRef) {
+            uploadDepthTexture(activeDepth)
+            uploadedDepthRef = activeDepth
+        }
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE9)
+        if (activeDepth != null && depthTexId != 0) {
+            GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, depthTexId)
+            GLES32.glUniform1i(uWarpBokehEnabled, 1)
+        } else {
+            GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, dummy2dTexId)
+            GLES32.glUniform1i(uWarpBokehEnabled, 0)
+        }
+        GLES32.glUniform1i(uWarpDepthTex, 9)
+        GLES32.glUniform1f(uWarpBokehFocusDepth, settings.bokehFocusDepth.coerceIn(0f, 1f))
+        GLES32.glUniform1f(uWarpBokehAperture, settings.bokehAperture.coerceIn(0f, 1f))
+        GLES32.glUniform1f(uWarpBokehHighlightBoost, settings.bokehHighlightBoost.coerceIn(0f, 1f))
+        GLES32.glUniform1i(uWarpBokehShowDepth, if (settings.bokehShowDepth) 1 else 0)
+
         GLES32.glBindVertexArray(emptyVao)
         GLES32.glDrawArrays(GLES32.GL_TRIANGLES, 0, 3)
         GLES32.glBindVertexArray(0)
@@ -522,7 +555,6 @@ class RawGlPipeline(private val context: Context) : Closeable {
         GLES32.glUniform3fv(uRawAsShotNeutral, 1, effectiveNeutral, 0)
         GLES32.glUniform1f(uRawExposureScale, exposureScale)
         GLES32.glUniform1i(uRawHighlightEnabled, if (settings.highlightRecoveryEnabled) 1 else 0)
-        GLES32.glUniform1f(uRawHighlightStrength, settings.highlightRecoveryStrength.coerceIn(0f, 1f))
         GLES32.glUniformMatrix3fv(uRawCamToTargetGamut, 1, false, camToTarget, 0)
 
         GLES32.glActiveTexture(GLES32.GL_TEXTURE1)
@@ -617,6 +649,11 @@ class RawGlPipeline(private val context: Context) : Closeable {
         if (lut3dTexId != 0) {
             GLES32.glDeleteTextures(1, intArrayOf(lut3dTexId), 0)
             lut3dTexId = 0
+        }
+        if (depthTexId != 0) {
+            GLES32.glDeleteTextures(1, intArrayOf(depthTexId), 0)
+            depthTexId = 0
+            uploadedDepthRef = null
         }
         if (dummy3dTexId != 0) {
             GLES32.glDeleteTextures(1, intArrayOf(dummy3dTexId), 0)
@@ -746,7 +783,6 @@ class RawGlPipeline(private val context: Context) : Closeable {
         uRawAsShotNeutral = GLES32.glGetUniformLocation(rawProgram, "uAsShotNeutral")
         uRawExposureScale = GLES32.glGetUniformLocation(rawProgram, "uExposureScale")
         uRawHighlightEnabled = GLES32.glGetUniformLocation(rawProgram, "uHighlightRecoveryEnabled")
-        uRawHighlightStrength = GLES32.glGetUniformLocation(rawProgram, "uHighlightRecoveryStrength")
         uRawCamToTargetGamut = GLES32.glGetUniformLocation(rawProgram, "uCamToTargetGamut")
         uRawDcpHsvEnabled = GLES32.glGetUniformLocation(rawProgram, "uDcpHsvEnabled")
         uRawDcpHsvTex = GLES32.glGetUniformLocation(rawProgram, "uDcpHsvTex")
@@ -797,6 +833,12 @@ class RawGlPipeline(private val context: Context) : Closeable {
         uWarpWorkingToOutputGamut = GLES32.glGetUniformLocation(warpProgram, "uWorkingToOutputGamut")
         uWarpPhotoOutputMode = GLES32.glGetUniformLocation(warpProgram, "uPhotoOutputMode")
         uWarpLinearMaxValue = GLES32.glGetUniformLocation(warpProgram, "uLinearMaxValue")
+        uWarpBokehEnabled = GLES32.glGetUniformLocation(warpProgram, "uBokehEnabled")
+        uWarpDepthTex = GLES32.glGetUniformLocation(warpProgram, "uDepthTex")
+        uWarpBokehFocusDepth = GLES32.glGetUniformLocation(warpProgram, "uBokehFocusDepth")
+        uWarpBokehAperture = GLES32.glGetUniformLocation(warpProgram, "uBokehAperture")
+        uWarpBokehHighlightBoost = GLES32.glGetUniformLocation(warpProgram, "uBokehHighlightBoost")
+        uWarpBokehShowDepth = GLES32.glGetUniformLocation(warpProgram, "uBokehShowDepth")
     }
 
     private fun allocateDummyTextures() {
@@ -901,6 +943,38 @@ class RawGlPipeline(private val context: Context) : Closeable {
             GLES32.GL_RGBA, GLES32.GL_FLOAT, lut.rgbaBuffer,
         )
         checkGlError("uploadCubeLut")
+    }
+
+    private fun uploadDepthTexture(depth: DepthMapData?) {
+        if (depthTexId != 0) {
+            GLES32.glDeleteTextures(1, intArrayOf(depthTexId), 0)
+            depthTexId = 0
+        }
+        if (depth == null) return
+
+        val ids = IntArray(1)
+        GLES32.glGenTextures(1, ids, 0)
+        depthTexId = ids[0]
+        depth.sensorDepthBuffer.position(0)
+
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, depthTexId)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_LINEAR)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_MAG_FILTER, GLES32.GL_LINEAR)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_S, GLES32.GL_CLAMP_TO_EDGE)
+        GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, GLES32.GL_TEXTURE_WRAP_T, GLES32.GL_CLAMP_TO_EDGE)
+        GLES32.glPixelStorei(GLES32.GL_UNPACK_ALIGNMENT, 4)
+        GLES32.glTexImage2D(
+            GLES32.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_R16F,
+            depth.sensorWidth,
+            depth.sensorHeight,
+            0,
+            GLES30.GL_RED,
+            GLES32.GL_FLOAT,
+            depth.sensorDepthBuffer,
+        )
+        checkGlError("uploadDepthTexture")
     }
 
     private fun linkProgram(vertSrc: String, fragSrc: String): Int {

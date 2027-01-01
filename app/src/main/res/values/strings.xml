@@ -124,7 +124,21 @@
     <string name="action_cancel">Cancel</string>
     <string name="label_rawnind_compare">Apply AI Denoised RAW</string>
     <string name="label_rawnind_accel">ACCELERATION</string>
-    <string name="label_rawnind_auto_nnapi">Auto (NNAPI)</string>
-    <string name="label_rawnind_cpu">CPU Only</string>
+    <string name="label_rawnind_auto_nnapi">Auto (XNNPACK)</string>
+    <string name="label_rawnind_cpu">CPU Safe</string>
+    <string name="label_rawnind_nnapi_beta">NNAPI (Beta)</string>
     <string name="cd_delete_rawnind_model">Delete downloaded RawNIND model</string>
+    <string name="section_bokeh">Optical Bokeh (Depth AI)</string>
+    <string name="desc_bokeh_intro">Flagship Depth Anything V3 Mono Large (728px HD) with baked-in sky separation, two-stage edge snapping, and a 96-tap linear HDR RAW bokeh disc.</string>
+    <string name="action_download_depth_model">Download DA3 Mono Large</string>
+    <string name="action_import_depth_model">Import depth .onnx</string>
+    <string name="action_compute_depth_bokeh">Compute Depth &amp; Bokeh</string>
+    <string name="action_recompute_depth">Re-compute Depth</string>
+    <string name="label_enable_bokeh">Enable Optical Bokeh</string>
+    <string name="label_bokeh_aperture">Aperture</string>
+    <string name="label_bokeh_focus">Focus Plane</string>
+    <string name="label_bokeh_highlights">Specular Bokeh Pop</string>
+    <string name="label_bokeh_show_depth">Inspect Depth &amp; Cutout</string>
+    <string name="hint_tap_to_focus">Tap anywhere on the preview photo to pull focus</string>
+    <string name="cd_delete_depth_model">Delete downloaded depth model</string>
 </resources>

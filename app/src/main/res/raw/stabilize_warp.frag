@@ -75,6 +75,14 @@ uniform mat3 uWorkingToOutputGamut; // Identity for video/DNG; Working->sRGB for
 uniform int uPhotoOutputMode;
 uniform float uLinearMaxValue; // Full-scale linear ceiling for DNG (e.g. 1.0 or 4.0) / Gainmap maxRatio (e.g. 4.0)
 
+// Linear-RAW Optical Bokeh powered by Depth Anything V2 (runs BEFORE tone-mapping / sRGB / Log)
+uniform int uBokehEnabled;
+uniform sampler2D uDepthTex;
+uniform float uBokehFocusDepth;      // 0.0 (far) .. 1.0 (near)
+uniform float uBokehAperture;        // 0.0 (subtle f/8) .. 1.0 (creamy f/1.0)
+uniform float uBokehHighlightBoost;  // 0.0 .. 1.0 specular bokeh-ball pop in linear HDR space
+uniform int uBokehShowDepth;         // 1 = visualize refined depth map & active focus band
+
 // ---------------------------------------------------------------------------
 // Rolling-shutter homography interpolation & fisheye distortion warp
 // ---------------------------------------------------------------------------
@@ -670,6 +678,126 @@ vec3 encodePq(vec3 linearRec2020) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Edge-Aware Linear-RAW Optical Bokeh (96-Tap Golden-Angle Vogel Disc Gather)
+// ---------------------------------------------------------------------------
+float sampleRefinedDepth(vec2 uv, float centerLuma) {
+    float cD = texture(uDepthTex, uv).r;
+    vec2 stepUv = 1.6 / vec2(uImageSize);
+    float dSum = cD * 2.2;
+    float wSum = 2.2;
+
+    // 8-tap luma-guided bilateral snap locks depth contours onto stray hair, glasses & collars
+    const vec2 offs[8] = vec2[8](
+        vec2(-1.0,  0.0), vec2( 1.0,  0.0),
+        vec2( 0.0, -1.0), vec2( 0.0,  1.0),
+        vec2(-1.0, -1.0), vec2( 1.0, -1.0),
+        vec2(-1.0,  1.0), vec2( 1.0,  1.0)
+    );
+    float guideScale = max(centerLuma * 0.28 + 0.032, 0.032);
+    float invGuideVar = 0.5 / (guideScale * guideScale);
+
+    for (int i = 0; i < 8; ++i) {
+        vec2 nUv = clamp(uv + offs[i] * stepUv, vec2(0.0), vec2(1.0));
+        float nD = texture(uDepthTex, nUv).r;
+        float nL = lumaOf(texture(uLinearFrameTex, nUv).rgb);
+        float dl = nL - centerLuma;
+        float spatialW = (i < 4) ? 1.0 : 0.65;
+        float w = spatialW * exp(-(dl * dl) * invGuideVar);
+        dSum += nD * w;
+        wSum += w;
+    }
+    return clamp(dSum / max(wSum, 1e-4), 0.0, 1.0);
+}
+
+// Signed Circle-of-Confusion radius factor (0.0 = tack sharp .. 1.0 = full aperture disc)
+float computeCoc(float d, float focusDepth, float aperture) {
+    float signedDist = d - focusDepth;
+    // Slight deadzone around focus plane keeps eyes & face razor-sharp
+    float deadzone = mix(0.11, 0.030, aperture);
+    float falloffSpan = mix(0.55, 0.22, aperture);
+    float raw = max(abs(signedDist) - deadzone, 0.0) / max(falloffSpan, 0.08);
+    // Natural foreground blur slightly softer than distant background
+    float shaped = (signedDist < 0.0) ? raw : (raw * 0.85);
+    return clamp(pow(clamp(shaped, 0.0, 1.0), 1.15), 0.0, 1.0);
+}
+
+vec3 applyOpticalBokeh(vec3 centerRgb, vec2 uv) {
+    float centerLuma = lumaOf(centerRgb);
+    float centerDepth = sampleRefinedDepth(uv, centerLuma);
+    float centerCoc = computeCoc(centerDepth, uBokehFocusDepth, uBokehAperture);
+
+    // Resolution-independent maximum disc radius (% of image short edge)
+    float shortEdge = float(min(uImageSize.x, uImageSize.y));
+    float maxRadiusPx = shortEdge * mix(0.006, 0.038, pow(uBokehAperture, 1.10));
+
+    // Fast path for tack-sharp pixels
+    if (centerCoc < 0.020) {
+        return centerRgb;
+    }
+
+    vec2 texel = 1.0 / vec2(uImageSize);
+    float centerBlurPx = maxRadiusPx * centerCoc;
+
+    // Seed center sample with modest energy weighting
+    float centerSpec = 1.0 + max(centerLuma - 0.35, 0.0) * (uBokehHighlightBoost * 5.0);
+    vec3 colorSum = centerRgb * centerSpec;
+    float weightSum = centerSpec;
+
+    const int SAMPLES = 96;
+    const float GOLDEN_ANGLE = 2.39996323;
+
+    // Slightly rotate spiral per pixel using low-discrepancy hash to eliminate banding at large apertures
+    float jitter = fract(sin(dot(uv * vec2(uImageSize), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+
+    for (int i = 0; i < SAMPLES; ++i) {
+        float fi = float(i) + 0.5;
+        float rNorm = sqrt(fi / float(SAMPLES));
+        float angle = fi * GOLDEN_ANGLE + jitter;
+        vec2 dir = vec2(cos(angle), sin(angle));
+        vec2 offsetPx = dir * (rNorm * centerBlurPx);
+        vec2 tapUv = clamp(uv + offsetPx * texel, vec2(0.0), vec2(1.0));
+
+        float tapDepth = texture(uDepthTex, tapUv).r;
+        float tapCoc = computeCoc(tapDepth, uBokehFocusDepth, uBokehAperture);
+
+        // Tight anti-bleed occlusion gating for razor-clean hair, glasses & shoulder edges:
+        //   - Sharp foreground subjects MUST NOT bleed into background pixels (prevents halos)
+        //   - Out-of-focus background MUST NOT bleed over sharp foreground edges
+        float occWeight = 1.0;
+        if (tapDepth > centerDepth + 0.022) {
+            occWeight = smoothstep(0.16, 0.52, tapCoc);
+        } else if (tapDepth < centerDepth - 0.022) {
+            occWeight = smoothstep(0.06, 0.25, centerCoc);
+        }
+
+        // Reject taps whose own CoC doesn't reach this distance (smooth optical rolloff)
+        float tapBlurPx = maxRadiusPx * max(tapCoc, centerCoc * 0.65);
+        float sampleRadiusPx = rNorm * centerBlurPx;
+        float reachWeight = smoothstep(tapBlurPx + 2.0, max(tapBlurPx - 2.0, 0.0), sampleRadiusPx);
+
+        float w = occWeight * reachWeight;
+        if (w <= 0.001) continue;
+
+        vec3 tapRgb = texture(uLinearFrameTex, tapUv).rgb;
+        float tapLuma = lumaOf(tapRgb);
+
+        // Linear-light specular highlight weighting -> glowing circular bokeh balls!
+        float specBoost = 1.0 + max(tapLuma - 0.32, 0.0) * (uBokehHighlightBoost * 7.2);
+        // Subtle optical cat's-eye / bright-rim aperture feel at outer disc edge
+        float rimBoost = mix(1.0, 1.0 + 0.16 * rNorm * rNorm, uBokehHighlightBoost);
+        float finalW = w * specBoost * rimBoost;
+
+        colorSum += tapRgb * finalW;
+        weightSum += finalW;
+    }
+
+    vec3 blurred = colorSum / max(weightSum, 1e-4);
+    // Smooth transition into focus plane
+    float blend = smoothstep(0.02, 0.15, centerCoc);
+    return mix(centerRgb, max(blurred, vec3(0.0)), blend);
+}
+
 void main() {
     vec2 srcUv = warpUv(vUv);
 
@@ -687,6 +815,23 @@ void main() {
         }
         // Independent spatial Luminance + Chroma bilateral NR cleans residual grain & blotches
         linearRgb = applySpatialDenoise(linearRgb, srcUv);
+    }
+
+    // Optional depth-map preview overlay showing exact focus plane & cutout mask
+    if (uBokehEnabled != 0 && uBokehShowDepth != 0) {
+        float rawD = sampleRefinedDepth(srcUv, lumaOf(linearRgb));
+        float dist = abs(rawD - uBokehFocusDepth);
+        float focusBand = 1.0 - smoothstep(0.025, 0.095, dist);
+        vec3 depthGray = vec3(pow(clamp(rawD, 0.0, 1.0), 0.95));
+        vec3 focusTint = vec3(0.96, 0.68, 0.24);
+        fragColor = vec4(mix(depthGray, focusTint, focusBand * 0.42), 1.0);
+        return;
+    }
+
+    // Physical linear-RAW optical bokeh (BEFORE tone mapping / sRGB / Log / LUT!)
+    // Keeps specular highlights above 1.0 linear so lights bloom into luminous circular discs.
+    if (uBokehEnabled != 0 && uBokehAperture > 0.01) {
+        linearRgb = applyOpticalBokeh(linearRgb, srcUv);
     }
 
     if (uPhotoAdjustEnabled != 0) {

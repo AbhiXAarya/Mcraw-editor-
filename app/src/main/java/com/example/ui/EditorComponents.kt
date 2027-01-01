@@ -8,8 +8,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,9 +62,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -155,13 +161,18 @@ fun FramePreviewCard(
     onScrubFinished: () -> Unit,
     onToggleViewMode: () -> Unit,
     onRefreshPreview: () -> Unit,
+    onTapToFocus: ((Float, Float) -> Unit)? = null,
 ) {
     val info = state.selectedClip?.info
-    val aspectRatio = if (info != null && info.width > 0 && info.height > 0) {
-        (info.width.toFloat() / info.height.toFloat()).coerceIn(0.65f, 2.2f)
-    } else {
-        16f / 9f
+    val bmp = state.previewBitmap
+    val aspectRatio = when {
+        bmp != null && bmp.width > 0 && bmp.height > 0 ->
+            (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.65f, 2.2f)
+        info != null && info.width > 0 && info.height > 0 ->
+            (info.width.toFloat() / info.height.toFloat()).coerceIn(0.65f, 2.2f)
+        else -> 16f / 9f
     }
+    val tapFocusActive = state.isDngActive && state.bokehEnabled && state.depthMapData != null && onTapToFocus != null
 
     StudioCard(
         title = stringResource(R.string.section_preview),
@@ -216,10 +227,37 @@ fun FramePreviewCard(
                 .fillMaxWidth()
                 .aspectRatio(aspectRatio)
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color.Black),
+                .background(Color.Black)
+                .then(
+                    if (tapFocusActive && bmp != null) {
+                        Modifier.pointerInput(bmp.width, bmp.height, state.depthMapData) {
+                            detectTapGestures { tapOffset ->
+                                val boxW = size.width.toFloat().coerceAtLeast(1f)
+                                val boxH = size.height.toFloat().coerceAtLeast(1f)
+                                val imgAspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                                val boxAspect = boxW / boxH
+                                val drawW: Float
+                                val drawH: Float
+                                if (imgAspect > boxAspect) {
+                                    drawW = boxW
+                                    drawH = boxW / imgAspect
+                                } else {
+                                    drawH = boxH
+                                    drawW = boxH * imgAspect
+                                }
+                                val left = (boxW - drawW) * 0.5f
+                                val top = (boxH - drawH) * 0.5f
+                                val nx = ((tapOffset.x - left) / drawW).coerceIn(0f, 1f)
+                                val ny = ((tapOffset.y - top) / drawH).coerceIn(0f, 1f)
+                                onTapToFocus?.invoke(nx, ny)
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            val bmp = state.previewBitmap
             if (bmp != null) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
@@ -227,6 +265,45 @@ fun FramePreviewCard(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
+                val reticleUv = state.bokehFocusTapUv
+                if (tapFocusActive && reticleUv != null) {
+                    val reticleColor = MaterialTheme.colorScheme.primary
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val imgAspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                        val boxAspect = size.width / size.height.coerceAtLeast(1f)
+                        val drawW: Float
+                        val drawH: Float
+                        if (imgAspect > boxAspect) {
+                            drawW = size.width
+                            drawH = size.width / imgAspect
+                        } else {
+                            drawH = size.height
+                            drawW = size.height * imgAspect
+                        }
+                        val left = (size.width - drawW) * 0.5f
+                        val top = (size.height - drawH) * 0.5f
+                        val cx = left + reticleUv.first * drawW
+                        val cy = top + reticleUv.second * drawH
+                        val r = 20.dp.toPx()
+                        drawCircle(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            radius = r + 1.5.dp.toPx(),
+                            center = Offset(cx, cy),
+                            style = Stroke(width = 3.5.dp.toPx()),
+                        )
+                        drawCircle(
+                            color = reticleColor,
+                            radius = r,
+                            center = Offset(cx, cy),
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                        drawCircle(
+                            color = reticleColor,
+                            radius = 3.dp.toPx(),
+                            center = Offset(cx, cy),
+                        )
+                    }
+                }
             } else if (state.isInspectingClip) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
